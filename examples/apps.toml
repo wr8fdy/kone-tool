@@ -1,0 +1,8 @@
+# Profile for every app that isn't listed below. Keep it free of macros.
+# Without this line, unlisted apps keep the profile you chose yourself.
+default = 1
+
+# Grim Dawn (Steam, Proton). `kone-tool apps` lists the names of open apps.
+[[rule]]
+app = "steam_app_219990"
+profile = 2

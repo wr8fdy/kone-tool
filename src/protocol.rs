@@ -306,6 +306,36 @@ impl<T: Transport> Mouse<T> {
         Ok(())
     }
 
+    /// Index of the active profile, from 0.
+    pub fn active_profile(&mut self) -> Result<u8> {
+        let state = self.read(Direct::ActiveProfile)?;
+        match state.first() {
+            Some(&p) if p < PROFILES => Ok(p),
+            _ => bail!("unexpected profile state {state:02x?}"),
+        }
+    }
+
+    /// Makes a profile active. Returns false if it already was.
+    ///
+    /// Does nothing in that case, to spare the mouse's memory.
+    pub fn set_profile(&mut self, profile: u8) -> Result<bool> {
+        let state = self.read(Direct::ActiveProfile)?;
+        ensure!(
+            state.len() >= 2 && profile < state[1] && state[1] <= PROFILES,
+            "profile {} is not enabled on the mouse",
+            profile + 1
+        );
+        if state[0] == profile {
+            return Ok(false);
+        }
+        self.write_step(Direct::ActiveProfile as u8, &[profile, state[1]])?;
+        ensure!(
+            self.read(Direct::ActiveProfile)?[..2] == [profile, state[1]],
+            "the mouse did not switch"
+        );
+        Ok(true)
+    }
+
     fn open_session(&mut self) -> Result<()> {
         if !self.session {
             self.session = true;
@@ -396,7 +426,7 @@ pub mod tests {
 
     /// Answers like the documented mouse and records what it was sent.
     #[derive(Default)]
-    struct Fake {
+    pub struct Fake {
         log: Rc<RefCell<Vec<Report>>>,
         needs_session: bool,
         garbage: bool,
@@ -412,6 +442,7 @@ pub mod tests {
         writes: usize,
         /// Returned for every slot once written, like the real mouse does.
         macro_buffer: Vec<u8>,
+        active: Option<u8>,
     }
 
     impl Transport for Fake {
@@ -422,6 +453,10 @@ pub mod tests {
             if r[3] == OP_SELECT {
                 if r[2] == CMD_SESSION {
                     self.session = payload[0] == 1;
+                } else if r[2] == Direct::ActiveProfile as u8 {
+                    assert_eq!(payload[1], PROFILES);
+                    self.active = Some(payload[0]);
+                    self.writes += 1;
                 } else if payload.len() > 3 {
                     assert!(self.session, "write outside a session");
                     if r[2] == CMD_MACRO {
@@ -473,7 +508,7 @@ pub mod tests {
                     };
                     all.chunks(PAYLOAD_LEN).nth(chunk).unwrap().to_vec()
                 }
-                0x45 => vec![2, 5],
+                0x45 => vec![self.active.unwrap_or(2), PROFILES],
                 _ if self.refuse > 0 && self.writes > 0 => {
                     self.refuse -= 1;
                     vec![0; 17]
@@ -588,6 +623,17 @@ pub mod tests {
         data[4] = SLOTS;
         set_checksum(&mut data);
         assert!(m.write_macro(&data).is_err());
+    }
+
+    #[test]
+    fn switches_profile_only_when_needed() {
+        let mut m = Mouse::connect(Fake::default()).unwrap();
+        assert!(!m.set_profile(2).unwrap());
+        assert_eq!(m.transport.writes, 0);
+        assert!(m.set_profile(0).unwrap());
+        assert_eq!(m.read(Direct::ActiveProfile).unwrap(), [0, 5]);
+        assert!(m.set_profile(5).is_err());
+        assert_eq!(m.transport.writes, 1);
     }
 
     #[test]

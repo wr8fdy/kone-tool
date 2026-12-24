@@ -1,0 +1,12 @@
+[Unit]
+Description=Switch Kone mouse profiles by active window
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.cargo/bin/kone-tool auto
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

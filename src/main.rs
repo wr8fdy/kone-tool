@@ -1,8 +1,10 @@
+mod auto;
 mod backup;
 mod decode;
 mod hid;
 mod protocol;
 mod timers;
+mod windows;
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
@@ -23,7 +25,7 @@ const WATCH_SLOT: u8 = 9;
 
 /// Back up and inspect the onboard memory of a ROCCAT Kone XP Air.
 ///
-/// Only write-macro, bind and restore-buttons change anything saved in the mouse.
+/// Only profile, auto, write-macro, bind and restore-buttons change anything saved in the mouse.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -35,6 +37,22 @@ struct Cli {
 enum Command {
     /// Find the mouse without sending it anything
     Find,
+    /// Switch to a profile
+    Profile {
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=5))]
+        profile: u8,
+    },
+    /// List the open apps by the names that `auto` uses
+    Apps {
+        /// Keep printing the active app whenever it changes
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Keep switching profiles to match the active window
+    Auto {
+        /// Default: ~/.config/kone-tool/apps.toml
+        rules: Option<PathBuf>,
+    },
     /// Check that the mouse answers, and show its active profile
     Info,
     /// Save all profiles, buttons and macros to a new file
@@ -135,6 +153,17 @@ fn main() -> Result<()> {
             print_device(&hid::find()?);
             Ok(())
         }
+        Command::Profile { profile } => {
+            let changed = auto::switch(profile)?;
+            let already = if changed { "" } else { "already " };
+            println!("Profile {profile} is {already}active");
+            Ok(())
+        }
+        Command::Apps { follow } => apps(follow),
+        Command::Auto { rules } => {
+            let path = rules.map_or_else(auto::default_path, Ok)?;
+            auto::run(&auto::Rules::load(&path)?)
+        }
         Command::Info => info(),
         Command::Backup { file, full } => backup(file, full),
         Command::Slot { profile, slots } => print_slots(profile - 1, &slots),
@@ -175,6 +204,26 @@ fn print_device(d: &hid::DeviceInfo) {
         d.release,
         d.node.display()
     );
+}
+
+fn apps(follow: bool) -> Result<()> {
+    let mut windows = windows::Windows::connect()?;
+    if !follow {
+        for app in windows.apps() {
+            println!("{app}");
+        }
+        return Ok(());
+    }
+    println!("Switch between windows; Ctrl+C stops.");
+    let mut last = None;
+    loop {
+        let active = windows.active();
+        if last.as_ref() != Some(&active) {
+            println!("{}", active.as_deref().unwrap_or("(no window)"));
+            last = Some(active);
+        }
+        windows.wait()?;
+    }
 }
 
 fn info() -> Result<()> {

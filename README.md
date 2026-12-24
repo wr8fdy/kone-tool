@@ -3,7 +3,7 @@
 Backs up and inspects the onboard memory of a ROCCAT Kone XP Air on Linux.
 Not affiliated with ROCCAT or Turtle Beach. No warranty; use at your own risk.
 
-Only `write-macro`, `bind` and `restore-buttons` change anything saved in
+Only `profile`, `auto`, `write-macro`, `bind` and `restore-buttons` change anything saved in
 the mouse. `write-macro` replaces the macro in its slot, which can't be read
 first, so rescue it with `watch` before. To verify it, start the macro and run
 `write-macro` again with `--check`. The button commands save the old button table to a file first, read the new one back, and restore
@@ -29,6 +29,20 @@ Then replug the mouse.
     cargo run -- backup mine.json  # never overwrites a file
     cargo run -- show mine.json --events
     cargo run -- watch             # save macros as buttons are pressed
+
+## Profiles by app
+
+Copy `examples/apps.toml` to `~/.config/kone-tool/apps.toml`, edit it, and run
+`kone-tool auto`. It needs the COSMIC desktop. `kone-tool apps` lists the names
+of the open apps. Unlisted apps get the default profile or, without a default,
+the profile that was active before the listed app. The profile is set when the
+active window changes, so the mouse's profile button works until then.
+
+To run it at login:
+
+    cargo install --locked --path .
+    cp systemd/kone-tool.service ~/.config/systemd/user/
+    systemctl --user enable --now kone-tool
 
 Backups contain your macros, which are keystrokes. Don't publish them.
 
