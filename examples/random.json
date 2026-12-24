@@ -1,0 +1,5 @@
+{
+  "name": "random",
+  "group": "kone-tool",
+  "random": { "keys": ["1", "2"], "min_ms": 100, "max_ms": 150 }
+}

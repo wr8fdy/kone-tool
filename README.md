@@ -30,6 +30,16 @@ Then replug the mouse.
     cargo run -- show mine.json --events
     cargo run -- watch             # save macros as buttons are pressed
 
+## Macro files
+
+`write-macro` takes one of three kinds, see `examples/`:
+
+- `timers`: keys that repeat, each at its own pace
+- `events`: an exact sequence
+- `random`: keys pressed in turn with uneven pauses. The mouse can't pick random
+  numbers, so the pauses are picked in advance and the pattern repeats once the
+  macro's memory is used up. Change `seed` to get other pauses.
+
 ## Profiles by app
 
 Copy `examples/apps.toml` to `~/.config/kone-tool/apps.toml`, edit it, and run

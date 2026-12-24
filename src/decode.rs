@@ -5,6 +5,8 @@ use std::fmt;
 use crate::protocol::{MACRO_LEN, checksum_ok, set_checksum};
 
 const EVENTS: std::ops::Range<usize> = 81..1041;
+/// Bytes for events; the last two stay zero to mark the end.
+pub const EVENTS_LEN: usize = EVENTS.end - EVENTS.start;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Macro {

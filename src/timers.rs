@@ -1,10 +1,10 @@
 //! Macro files: several repeating keys, combined into one looping macro,
 //! because the mouse runs only one macro at a time.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::decode::{Event, Macro, Pause, Playback, TICKS_PER_SECOND, key_code};
+use crate::decode::{EVENTS_LEN, Event, Macro, Pause, Playback, TICKS_PER_SECOND, key_code};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +18,24 @@ pub struct MacroFile {
     /// Or an exact sequence, which is then looped.
     #[serde(default)]
     pub events: Vec<Step>,
+    /// Or keys pressed in turn, with uneven pauses.
+    #[serde(default)]
+    pub random: Option<Random>,
+}
+
+/// The mouse can't pick random numbers, so the pauses are picked here and the
+/// macro's memory is filled with as many rounds as fit.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Random {
+    pub keys: Vec<String>,
+    /// From one key press to the next.
+    pub min_ms: u32,
+    pub max_ms: u32,
+    /// The same file always gives the same macro, so that it can be verified.
+    /// Another seed gives other pauses.
+    #[serde(default)]
+    pub seed: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,20 +64,79 @@ fn pause(from: u64, to: u64) -> Result<Pause> {
     Pause::from_ticks(ticks).context("a pause is too short or too long")
 }
 
+/// SplitMix64: a small generator, good enough for pauses.
+fn pick(state: &mut u64, min: u32, max: u32) -> u32 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    min + (z % u64::from(max - min + 1)) as u32
+}
+
+impl Random {
+    fn events(&self) -> Result<Vec<Event>> {
+        let (min_ms, max_ms) = (self.min_ms, self.max_ms);
+        ensure!(min_ms >= 20, "min_ms must be 20 or more");
+        ensure!(max_ms <= 60_000, "max_ms must be 60000 or less");
+        // Rounded inwards, so that no pause leaves the range.
+        let min = (min_ms * TICKS_PER_SECOND).div_ceil(1000);
+        let max = max_ms * TICKS_PER_SECOND / 1000;
+        ensure!(min < max, "max_ms must be larger than min_ms");
+        ensure!(!self.keys.is_empty(), "random needs at least one key");
+        let mut keys = Vec::new();
+        for k in &self.keys {
+            keys.push(key_code(k).with_context(|| format!("unknown key {k:?}"))?);
+        }
+
+        let size = |p: Pause| if p.long > 0 { 6 } else { 2 };
+        let mut state = self.seed;
+        let mut used = 0;
+        let mut events = Vec::new();
+        // The pause after the last release goes before the first press.
+        let mut rest = None;
+        'full: loop {
+            let mut round = Vec::new();
+            for &key in &keys {
+                let every = pick(&mut state, min, max);
+                let longest = (min / 2).min(31);
+                let hold = pick(&mut state, longest.div_ceil(2), longest);
+                let hold = Pause::from_ticks(hold).context("key press too short")?;
+                let wait = Pause::from_ticks(every - hold.ticks()).context("pause too short")?;
+                used += size(hold) + size(wait);
+                if used > EVENTS_LEN - 2 {
+                    break 'full;
+                }
+                round.push((key, hold, wait));
+            }
+            for (key, hold, wait) in round {
+                events.push((rest.replace(wait), true, key));
+                events.push((Some(hold), false, key));
+            }
+        }
+        let last = rest.context("too many keys")?;
+        Ok(events
+            .into_iter()
+            .map(|(pause, pressed, key)| Event {
+                pause: pause.unwrap_or(last),
+                pressed,
+                key,
+            })
+            .collect())
+    }
+}
+
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
 impl MacroFile {
     pub fn build(&self) -> Result<Macro> {
-        ensure!(
-            self.timers.is_empty() != self.events.is_empty(),
-            "a macro file needs either timers or events"
-        );
-        let events = if self.events.is_empty() {
-            self.combine_timers()?
-        } else {
-            self.sequence()?
+        let events = match (&self.random, self.timers.len(), self.events.len()) {
+            (Some(random), 0, 0) => random.events()?,
+            (None, 1.., 0) => self.combine_timers()?,
+            (None, 0, 1..) => self.sequence()?,
+            _ => bail!("a macro file needs exactly one of timers, events or random"),
         };
         Ok(Macro {
             header_lost: false,
@@ -190,6 +267,7 @@ mod tests {
                 })
                 .collect(),
             events: Vec::new(),
+            random: None,
         }
         .build()
     }
@@ -216,6 +294,49 @@ mod tests {
         assert_eq!(twos[1] - twos[0], 5 * TICKS_PER_SECOND);
         let data = m.encode(4, 25).unwrap();
         assert_eq!(Macro::decode(&data).unwrap(), m);
+    }
+
+    #[test]
+    fn random_pauses_stay_in_range() {
+        let text = include_str!("../examples/random.json");
+        let mut file: MacroFile = serde_json::from_str(text).unwrap();
+        let m = file.build().unwrap();
+        assert_eq!(file.build().unwrap(), m);
+        assert_eq!(Macro::decode(&m.encode(4, 25).unwrap()).unwrap(), m);
+
+        // Two rounds, to include the pause where the loop starts again.
+        let mut at = 0;
+        let mut presses = Vec::new();
+        for e in m.events.iter().chain(&m.events) {
+            at += e.pause.ticks();
+            if e.pressed {
+                presses.push((at, e.key));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for w in presses.windows(2) {
+            assert_ne!(w[0].1, w[1].1, "keys must alternate");
+            let ms = f64::from(w[1].0 - w[0].0) * 1000.0 / f64::from(TICKS_PER_SECOND);
+            assert!((100.0..=150.0).contains(&ms), "{ms}");
+            seen.insert(w[1].0 - w[0].0);
+        }
+        assert!(presses.len() > 200 && seen.len() > 20);
+
+        file.random.as_mut().unwrap().seed = 1;
+        assert_ne!(file.build().unwrap(), m);
+        for (min, max) in [(10, 50), (100, 100), (150, 100), (100, 70_000)] {
+            let random = file.random.as_mut().unwrap();
+            (random.min_ms, random.max_ms) = (min, max);
+            assert!(file.build().is_err());
+        }
+        // Every size must fit in the macro's memory.
+        for (min, max) in [(20, 25), (20, 60), (60, 130), (1000, 60_000)] {
+            for seed in 0..50 {
+                let random = file.random.as_mut().unwrap();
+                (random.min_ms, random.max_ms, random.seed) = (min, max, seed);
+                file.build().unwrap().encode(0, 0).unwrap();
+            }
+        }
     }
 
     #[test]
