@@ -1,0 +1,5 @@
+/target
+/*.json
+/macros-*/
+/rescued-macros/
+/buttons-*.bin

@@ -1,0 +1,54 @@
+# kone-tool
+
+Backs up and inspects the onboard memory of a ROCCAT Kone XP Air on Linux.
+Not affiliated with ROCCAT or Turtle Beach. No warranty; use at your own risk.
+
+Only `write-macro`, `bind` and `restore-buttons` change anything saved in
+the mouse. `write-macro` replaces the macro in its slot, which can't be read
+first, so rescue it with `watch` before. To verify it, start the macro and run
+`write-macro` again with `--check`. The button commands save the old button table to a file first, read the new one back, and restore
+the old one if it differs. Everything else only reads.
+
+The tool stops if the mouse doesn't answer plain reads as expected. Writing sets
+a temporary "software is running" flag, cleared on exit. If you interrupt a
+write, replug the mouse and run `restore-buttons`.
+
+## Setup
+
+Connect the mouse with its cable; the wireless receiver isn't supported yet.
+
+    sudo cp udev/70-kone-tool.rules /etc/udev/rules.d/
+    sudo udevadm control --reload
+
+Then replug the mouse.
+
+## Use
+
+    cargo run -- find              # doesn't send anything
+    cargo run -- info              # plain reads
+    cargo run -- backup mine.json  # never overwrites a file
+    cargo run -- show mine.json --events
+    cargo run -- watch             # save macros as buttons are pressed
+
+Backups contain your macros, which are keystrokes. Don't publish them.
+
+## Protocol
+
+- https://github.com/Keksuccino/Kone-XP-Air-Manager-MacOS (public domain; macro
+  format; tested on the Turtle Beach IDs)
+- https://github.com/cakebomb999/konexp/pull/2 (tested on `1e7d:2cb2`)
+
+Over the cable the target byte is 0. With 1, meant for the receiver, the mouse
+refuses everything with status `0x0c`.
+
+Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
+
+- Reading a macro ignores the requested slot and returns the last macro that
+  was started. Pressing a macro button loads that button's record, with a valid
+  checksum, so `watch` can collect them one by one.
+- Bytes 3 and 4 of a loaded record are its real profile and slot.
+- All captured looping macros have loop bytes `01 00 00 00`, and their buttons
+  use mode `0x0702`.
+- Pauses run in ticks of 1/512 s, not in the milliseconds Swarm assumes. See
+  `Pause` in `src/decode.rs`. Swarm's 150 ms pauses really last 119 ms.
+- After a write the new macro can be read back only once it has been started.

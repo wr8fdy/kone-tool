@@ -1,0 +1,8 @@
+{
+  "name": "one-and-two",
+  "group": "kone-tool",
+  "timers": [
+    { "key": "1", "every_ms": 100 },
+    { "key": "2", "every_ms": 5000 }
+  ]
+}
