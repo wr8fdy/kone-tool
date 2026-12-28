@@ -11,7 +11,7 @@ use cosmic::widget::{self, svg, text, text_editor};
 use cosmic::{Element, theme};
 
 use crate::recorder::{self, Recorder};
-use crate::{Work, accent, choice, class, state};
+use crate::{Work, accent, choice, class, group, state};
 use kone_tool::actions::{self, Record};
 use kone_tool::decode::{self, EVENTS_LEN, Macro, Playback, macro_trigger, record};
 use kone_tool::library::{self, Backups, Content, Library, OnMouse, Saved};
@@ -340,7 +340,7 @@ impl Page {
         Self::new(library, on_mouse, backups.ok(), status)
     }
 
-    fn new(
+    pub fn new(
         library: Option<Library>,
         on_mouse: Option<OnMouse>,
         backups: Option<Backups>,
@@ -685,6 +685,27 @@ impl Page {
             data,
             button: play.button(),
         })
+    }
+
+    /// What the buttons are known to run.
+    pub fn held(&self) -> Option<&OnMouse> {
+        self.on_mouse.as_ref()
+    }
+
+    /// Call it before a copied macro is written: backs up what it replaces.
+    pub fn replacing(&mut self, data: &[u8]) -> Result<()> {
+        let (profile, slot) = library::place(data).context("it belongs to no button")?;
+        let on_mouse = self.on_mouse.as_mut().context("no list of macros")?;
+        let backups = self.backups.as_ref().context("no place for backups")?;
+        on_mouse.replace(profile, slot, backups).map(drop)
+    }
+
+    /// A copied macro is on the mouse now.
+    pub fn copied(&mut self, data: &[u8]) {
+        // Only a name would be missing.
+        if let Some(on_mouse) = &mut self.on_mouse {
+            let _ = on_mouse.set(data);
+        }
     }
 
     pub fn written(&mut self) {
@@ -1500,28 +1521,6 @@ fn input<'a>(hint: &'static str, value: &str, width: f32) -> widget::TextInput<'
     widget::text_input(hint, value.to_string()).width(Length::Fixed(width))
 }
 
-/// A titled box, with a note and buttons next to the title.
-fn group<'a>(
-    title: &'static str,
-    note: impl Into<String>,
-    buttons: impl IntoIterator<Item = Element<'a, Message>>,
-    content: Element<'a, Message>,
-) -> Element<'a, Message> {
-    let mut top = vec![
-        text::heading(title).into(),
-        text::body(note.into()).width(Length::Fill).into(),
-    ];
-    top.extend(buttons);
-    let top = widget::row::with_children(top)
-        .spacing(8)
-        .align_y(Alignment::Center);
-    widget::container(widget::column::with_children(vec![top.into(), content]).spacing(10))
-        .class(theme::Container::Card)
-        .padding(12)
-        .width(Length::Fill)
-        .into()
-}
-
 /// What all ways of editing have in common.
 fn head<'a>(draft: &Draft) -> Element<'a, Message> {
     let plays = [
@@ -1910,7 +1909,7 @@ mod tests {
     #[test]
     fn edits_a_macro_from_the_mouse_and_can_go_back() {
         let mut p = page("live");
-        let table = with_button(&vec![0; BUTTONS_LEN], TARGETS[1], actions::MACRO_TOGGLE);
+        let table = with_button(&[0; BUTTONS_LEN], TARGETS[1], actions::MACRO_TOGGLE);
         let send = |p: &mut Page, m| p.update(m, 4, Some(&table));
         let data = record_from_swarm();
         p.read(&data);

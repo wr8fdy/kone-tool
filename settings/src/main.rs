@@ -2,10 +2,11 @@
 
 mod drawing;
 mod macros;
+mod profile;
 mod recorder;
 mod tuning;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::Sender;
 
 use cosmic::app::{Core, Settings, Task};
@@ -16,6 +17,7 @@ use cosmic::{ApplicationExt, Element, executor, theme};
 
 use drawing::Spot;
 use kone_tool::actions::{self, Group, Record};
+use kone_tool::copy;
 use kone_tool::decode::record;
 use kone_tool::link::{self, Block, Command, State, Update};
 use kone_tool::protocol::{SLOTS, with_button};
@@ -32,6 +34,7 @@ fn main() -> cosmic::iced::Result {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Profile,
     Buttons,
     Macros,
     Sensor,
@@ -49,6 +52,23 @@ pub struct Work {
     progress: Option<f32>,
 }
 
+/// A profile that is being copied, one piece after the other.
+struct Copying {
+    to: u8,
+    /// The first one is being written.
+    steps: VecDeque<Command>,
+    done: f32,
+    total: f32,
+}
+
+/// About how much longer a macro takes than a table.
+fn weight(step: &Command) -> f32 {
+    match step {
+        Command::WriteMacro { .. } => 5.0,
+        _ => 1.0,
+    }
+}
+
 /// A step that can be undone.
 struct Edit {
     page: Page,
@@ -59,6 +79,8 @@ struct Edit {
 struct App {
     core: Core,
     page: Page,
+    profile: profile::Page,
+    copying: Option<Copying>,
     macros: macros::Page,
     /// What is being done with a macro, and how much of it is done.
     macro_work: Option<Work>,
@@ -88,6 +110,7 @@ struct App {
 enum Message {
     Mouse(Update),
     Page(Page),
+    Copy(profile::Message),
     Macros(macros::Message),
     Tuning(tuning::Message),
     Profile(u8),
@@ -140,7 +163,170 @@ impl App {
             self.send(Command::Read(Block::Settings, state.profile));
             self.send(Command::Read(Block::LiftOff, 0));
         }
+        if self.page == Page::Profile {
+            self.send(Command::Read(Block::Settings, state.profile));
+            self.read_target();
+        }
         self.follow();
+    }
+
+    /// The shown profile and the one to copy it to.
+    fn copy_from_to(&self) -> Option<(u8, u8)> {
+        let state = self.state?;
+        let to = self.profile.to(state.profile, state.enabled)?;
+        Some((state.profile, to))
+    }
+
+    /// Reads the profile to copy to; the shown one is read anyway.
+    fn read_target(&self) {
+        let Some((_, to)) = self.copy_from_to() else {
+            return;
+        };
+        if !self.saved.contains_key(&(Block::Buttons, to)) {
+            self.send(Command::Read(Block::Buttons, to));
+        }
+        self.send(Command::Read(Block::Settings, to));
+    }
+
+    /// Why nothing can be copied now.
+    fn copy_blocked(&self) -> Option<&'static str> {
+        let Some((from, to)) = self.copy_from_to() else {
+            return Some("There is no other profile to copy to.");
+        };
+        if !self.changed().is_empty() {
+            return Some("Apply or undo your other changes first.");
+        }
+        let known = |p| [Block::Buttons, Block::Settings].map(|b| self.saved.contains_key(&(b, p)));
+        (known(from) != [true; 2] || known(to) != [true; 2]).then_some("Reading the mouse...")
+    }
+
+    fn copy(&mut self, message: profile::Message) {
+        use profile::Message as M;
+        match message {
+            M::Name(name) => {
+                if let Some(state) = self.state {
+                    self.profile.rename(state.profile, &name);
+                }
+            }
+            M::To(profile) => {
+                self.profile.aim(profile);
+                self.read_target();
+            }
+            M::Toggle(part) => self.profile.toggle(part),
+            M::Cancel => self.profile.question = None,
+            M::Copy => {
+                if let Some((from, to)) = self.copy_from_to()
+                    && self.copy_blocked().is_none()
+                {
+                    self.ask_to_copy(from, to);
+                }
+            }
+            M::Confirm => {
+                if let Some(question) = self.profile.question.take()
+                    && self.work().is_none()
+                {
+                    self.start_copy(question);
+                }
+            }
+        }
+    }
+
+    fn ask_to_copy(&mut self, from: u8, to: u8) {
+        let both = |block| [from, to].map(|p| self.saved[&(block, p)].as_slice());
+        let (tables, settings) = (both(Block::Buttons), both(Block::Settings));
+        let held = self.macros.held();
+        match copy::plan(from, to, self.profile.parts, tables, settings, held) {
+            Ok(plan) if plan.is_empty() => {
+                self.profile.status = if plan.skipped.is_empty() {
+                    "They are already the same.".into()
+                } else {
+                    "Only macros differ, and those aren't saved on this PC. Start one, then use Save from mouse on the macros page.".into()
+                };
+            }
+            Ok(plan) => {
+                self.profile.status.clear();
+                self.profile.question = Some(profile::Question { from, to, plan });
+            }
+            Err(e) => self.profile.status = format!("Can't copy: {e:#}"),
+        }
+    }
+
+    fn start_copy(&mut self, question: profile::Question) {
+        let profile::Question { to, plan, .. } = question;
+        let blocks = [
+            (Block::Buttons, plan.table),
+            (Block::Settings, plan.settings),
+        ];
+        let mut steps = VecDeque::new();
+        for (block, new) in blocks {
+            if let (Some(new), Some(old)) = (new, self.saved.get(&(block, to))) {
+                steps.push_back(Command::Write {
+                    block,
+                    profile: to,
+                    old: old.clone(),
+                    new,
+                });
+            }
+        }
+        let macros = plan.macros.into_iter();
+        steps.extend(macros.map(|(data, button)| Command::WriteMacro { data, button }));
+        self.copying = Some(Copying {
+            to,
+            total: steps.iter().map(weight).sum(),
+            done: 0.0,
+            steps,
+        });
+        self.next_copy();
+    }
+
+    /// Writes the next piece, or ends.
+    fn next_copy(&mut self) {
+        let Some(copying) = &self.copying else {
+            return;
+        };
+        let Some(step) = copying.steps.front().cloned() else {
+            let name = self.profile.names.label(copying.to);
+            self.profile.status = format!("Copied to \"{name}\". Its old values are backed up.");
+            self.copying = None;
+            return;
+        };
+        if let Command::WriteMacro { data, .. } = &step
+            && let Err(e) = self.macros.replacing(data)
+        {
+            self.stop_copy(&format!("{e:#}"));
+            return;
+        }
+        self.macro_work = Some(Work {
+            label: "Copying the profile",
+            progress: Some(copying.done / copying.total),
+        });
+        self.send(step);
+    }
+
+    /// The first piece is written.
+    fn copied(&mut self) {
+        self.macro_work = None;
+        if let Some(copying) = &mut self.copying
+            && let Some(step) = copying.steps.pop_front()
+        {
+            copying.done += weight(&step);
+            if let Command::WriteMacro { data, .. } = &step {
+                self.macros.copied(data);
+            }
+        }
+        self.next_copy();
+    }
+
+    fn stop_copy(&mut self, error: &str) {
+        self.macro_work = None;
+        if let Some(copying) = self.copying.take() {
+            let name = self.profile.names.label(copying.to);
+            self.profile.status = if copying.done > 0.0 {
+                format!("Stopped, \"{name}\" is only partly copied: {error}. Copy it again.")
+            } else {
+                format!("Nothing was copied to \"{name}\": {error}")
+            };
+        }
     }
 
     fn changed(&self) -> Vec<Key> {
@@ -188,6 +374,10 @@ impl App {
                     self.live_stage = None;
                 }
                 self.loaded((block, profile), data);
+                if self.copying.is_some() {
+                    self.copied();
+                    return;
+                }
                 self.writing = self.writing.saturating_sub(1);
                 if self.writing == 0 && self.changed().is_empty() {
                     self.history.clear();
@@ -196,9 +386,16 @@ impl App {
             }
             Update::Progress(part) => {
                 if let Some(work) = &mut self.macro_work {
-                    work.progress = Some(part);
+                    work.progress = Some(match &self.copying {
+                        Some(c) => {
+                            let step = c.steps.front().map_or(0.0, weight);
+                            (c.done + part * step) / c.total
+                        }
+                        None => part,
+                    });
                 }
             }
+            Update::MacroWritten if self.copying.is_some() => self.copied(),
             Update::MacroWritten => {
                 self.macro_work = None;
                 self.macros.written();
@@ -212,6 +409,9 @@ impl App {
                 self.macros.checked(same);
             }
             Update::Failed(error) => {
+                if self.copying.is_some() {
+                    self.stop_copy(&error);
+                }
                 let error = format!("Failed: {error}");
                 if self.macro_work.take().is_some() {
                     self.macros.status.clone_from(&error);
@@ -220,6 +420,8 @@ impl App {
                 self.status = error;
             }
             Update::Unplugged => {
+                self.stop_copy("the mouse was unplugged");
+                self.profile.question = None;
                 if self.macro_work.take().is_some() {
                     self.macros.status = "Failed: the mouse was unplugged.".into();
                 }
@@ -383,6 +585,8 @@ impl cosmic::Application for App {
         let mut app = Self {
             core,
             page: Page::Buttons,
+            profile: profile::Page::open(),
+            copying: None,
             macros: macros::Page::open(),
             macro_work: None,
             commands: None,
@@ -436,6 +640,7 @@ impl cosmic::Application for App {
                 self.show_profile();
             }
             Message::Tuning(message) => return self.tune(message),
+            Message::Copy(message) => self.copy(message),
             Message::Macros(message) => {
                 let profile = self.state.map_or(0, |s| s.profile);
                 let table = self.saved.get(&(Block::Buttons, profile));
@@ -494,7 +699,7 @@ impl cosmic::Application for App {
         (0..state.enabled)
             .map(|p| {
                 let on = p == state.profile;
-                choice(format!("Profile {}", p + 1), on, Message::Profile(p)).into()
+                choice(self.profile.names.label(p), on, Message::Profile(p)).into()
             })
             .collect()
     }
@@ -508,12 +713,16 @@ impl cosmic::Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
+        if let Some(dialog) = self.profile.dialog() {
+            return Some(dialog.map(Message::Copy));
+        }
         let dialog = self.macros.dialog(self.state?.profile)?;
         Some(dialog.map(Message::Macros))
     }
 
     fn view(&self) -> Element<'_, Message> {
         let pages = [
+            ("Profile", Page::Profile),
             ("Buttons", Page::Buttons),
             ("Macros", Page::Macros),
             ("Sensor", Page::Sensor),
@@ -528,6 +737,18 @@ impl cosmic::Application for App {
             .spacing(6)
             .width(Length::Fixed(120.0));
         let content = match self.page {
+            Page::Profile => match self.state {
+                Some(state) => self
+                    .profile
+                    .view(
+                        state.profile,
+                        state.enabled,
+                        self.copy_blocked(),
+                        self.work(),
+                    )
+                    .map(Message::Copy),
+                None => self.waiting(None),
+            },
             Page::Buttons => self.buttons_view(),
             Page::Macros => {
                 let profile = self.state.map_or(0, |s| s.profile);
@@ -731,6 +952,28 @@ impl App {
     }
 }
 
+/// A titled box, with a note and buttons next to the title.
+fn group<'a, M: Clone + 'static>(
+    title: &'static str,
+    note: impl Into<String>,
+    buttons: impl IntoIterator<Item = Element<'a, M>>,
+    content: Element<'a, M>,
+) -> Element<'a, M> {
+    let mut top = vec![
+        text::heading(title).into(),
+        text::body(note.into()).width(Length::Fill).into(),
+    ];
+    top.extend(buttons);
+    let top = widget::row::with_children(top)
+        .spacing(8)
+        .align_y(Alignment::Center);
+    widget::container(widget::column::with_children(vec![top.into(), content]).spacing(10))
+        .class(theme::Container::Card)
+        .padding(12)
+        .width(Length::Fill)
+        .into()
+}
+
 /// The status line, or what is going on with a bar that moves.
 fn state<'a, M: Clone + 'a>(work: Option<Work>, status: impl Into<String>) -> Element<'a, M> {
     let Some(work) = work else {
@@ -879,6 +1122,132 @@ mod tests {
         app.mouse(Update::Data(Block::Settings, 4, now.bytes().to_vec()));
         let shown = app.tuning().unwrap().unwrap();
         assert_eq!((shown.stage(), RATES[shown.rate()]), (3, 125));
+    }
+
+    fn table(profile: u8, buttons: &[(u8, Record)]) -> Vec<u8> {
+        let mut table = vec![0; kone_tool::protocol::BUTTONS_LEN];
+        table[..3].copy_from_slice(&[0x07, 125, profile]);
+        let click = with_button(&table, 0, [0, 0, 1, 1]);
+        let add = |t: Vec<u8>, &(slot, r): &(u8, Record)| with_button(&t, slot, r);
+        buttons.iter().fold(click, add)
+    }
+
+    fn settings_of(profile: u8, dpi: u16) -> Vec<u8> {
+        let mut data = real();
+        data[2] = profile;
+        kone_tool::protocol::set_checksum(&mut data);
+        let mut tuning = Tuning::new(data).unwrap();
+        tuning.set_dpi(0, dpi);
+        tuning.bytes().to_vec()
+    }
+
+    /// Copying profile 1, with a macro on slot 9, to profile 2 is agreed to.
+    fn copying(dir: &std::path::Path) -> (App, std::sync::mpsc::Receiver<Command>) {
+        use kone_tool::library::{Backups, OnMouse};
+        use kone_tool::timers::{MacroFile, Timer};
+        let _ = std::fs::remove_dir_all(dir);
+        let timer = Timer {
+            key: "1".into(),
+            every_ms: 100,
+        };
+        let file = MacroFile::with_timers("x", vec![timer]);
+        let mut held = OnMouse::open(dir.join("held"));
+        for profile in [0, 1] {
+            let data = file.build().unwrap().encode(profile, 9).unwrap();
+            held.set(&data).unwrap();
+        }
+        let names = kone_tool::names::Names::open(dir.join("names.json")).unwrap();
+        let (mut app, _) = <App as cosmic::Application>::init(Core::default(), ());
+        let backups = Backups::new(dir.join("backups"));
+        app.macros = macros::Page::new(None, Some(held), Some(backups), String::new());
+        app.profile = profile::Page::new(names, String::new());
+        app.page = Page::Profile;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.mouse(Update::Started(sender));
+        app.mouse(Update::State(State {
+            profile: 0,
+            enabled: 5,
+            battery: None,
+        }));
+        assert!(app.copy_blocked().is_some());
+        let tables = [
+            table(0, &[(9, actions::MACRO_HOLD)]),
+            table(1, &[(3, [0, 0, 2, 1])]),
+        ];
+        for (p, table) in (0..).zip(tables) {
+            app.mouse(Update::Data(Block::Buttons, p, table));
+            let settings = settings_of(p, 400 * (1 + u16::from(p)));
+            app.mouse(Update::Data(Block::Settings, p, settings));
+        }
+        assert_eq!(app.copy_blocked(), None);
+        assert_eq!(receiver.try_iter().count(), 4, "reads both profiles");
+        app.copy(profile::Message::Copy);
+        assert_eq!(receiver.try_iter().count(), 0, "asks first");
+        app.copy(profile::Message::Confirm);
+        (app, receiver)
+    }
+
+    #[test]
+    fn copies_a_profile_one_piece_after_the_other() {
+        let dir = std::env::temp_dir().join(format!("kone-copying-{}", std::process::id()));
+        let (mut app, receiver) = copying(&dir);
+        let mut parts = Vec::new();
+        for expected in [Block::Buttons, Block::Settings] {
+            let sent: Vec<_> = receiver.try_iter().collect();
+            let [
+                Command::Write {
+                    block,
+                    profile: 1,
+                    new,
+                    ..
+                },
+            ] = sent.as_slice()
+            else {
+                panic!("{sent:?}")
+            };
+            assert_eq!(*block, expected);
+            parts.push(app.work().unwrap().progress.unwrap());
+            app.mouse(Update::Written(*block, 1, new.clone()));
+        }
+        let sent: Vec<_> = receiver.try_iter().collect();
+        let [Command::WriteMacro { data, button }] = sent.as_slice() else {
+            panic!("{sent:?}")
+        };
+        assert_eq!((&data[3..5], *button), (&[1, 9][..], actions::MACRO_HOLD));
+        let known = |app: &App| app.macros.held().unwrap().get(1, 9).is_some();
+        assert!(!known(&app), "it may hold anything while it is written");
+        assert_eq!(std::fs::read_dir(dir.join("backups")).unwrap().count(), 1);
+        parts.push(app.work().unwrap().progress.unwrap());
+        app.mouse(Update::Progress(0.5));
+        parts.push(app.work().unwrap().progress.unwrap());
+        assert!(parts.is_sorted() && parts[3] < 1.0, "{parts:?}");
+        app.mouse(Update::MacroWritten);
+        assert!(known(&app));
+        assert_eq!(app.work(), None);
+        assert!(app.profile.status.starts_with("Copied"));
+        assert_eq!(receiver.try_iter().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stops_copying_after_a_failure() {
+        let dir = std::env::temp_dir().join(format!("kone-stopped-{}", std::process::id()));
+        for (written, status) in [(false, "Nothing"), (true, "Stopped")] {
+            let (mut app, receiver) = copying(&dir);
+            if written {
+                app.mouse(Update::Written(Block::Buttons, 1, table(1, &[])));
+            }
+            let _ = receiver.try_iter().count();
+            app.mouse(Update::Failed("x".into()));
+            assert_eq!(app.work(), None);
+            assert!(
+                app.profile.status.starts_with(status),
+                "{}",
+                app.profile.status
+            );
+            assert_eq!(receiver.try_iter().count(), 0, "nothing more is written");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

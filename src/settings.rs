@@ -210,6 +210,20 @@ impl Settings {
         [self.0[at], self.0[at + 1], self.0[at + 2]]
     }
 
+    /// Everything before the lighting: DPI, angle snapping and report rate.
+    pub fn copy_sensor(&mut self, from: &Self) {
+        self.copy(from, ENABLED..EFFECT);
+    }
+
+    pub fn copy_lights(&mut self, from: &Self) {
+        self.copy(from, EFFECT..SETTINGS_LEN - 2);
+    }
+
+    fn copy(&mut self, from: &Self, part: std::ops::Range<usize>) {
+        self.0[part.clone()].copy_from_slice(&from.0[part]);
+        set_checksum(&mut self.0);
+    }
+
     /// The colour that most of the lights have, or else the wheel's. `None` if
     /// the lights are off or choose their colours by themselves.
     pub fn main_colour(&self) -> Option<[u8; 3]> {

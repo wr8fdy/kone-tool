@@ -13,6 +13,7 @@ use cosmic::widget::{self, autosize, icon, text};
 use cosmic::{Element, applet};
 
 use kone_tool::link::{self, Block, Command, State, Update};
+use kone_tool::names::Names;
 use kone_tool::settings::Settings;
 
 static AUTOSIZE_ID: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("kone-applet"));
@@ -32,6 +33,7 @@ struct Applet {
     error: Option<String>,
     /// The main colour of each profile's lights, once it is read.
     colours: BTreeMap<u8, Option<[u8; 3]>>,
+    names: Names,
     /// The profile whose lights are being read.
     reading: Option<u8>,
 }
@@ -54,6 +56,13 @@ impl Applet {
         }
     }
 
+    /// Keeps the names it has if the file can't be read.
+    fn read_names(&mut self) {
+        if let Ok(names) = Names::default_path().and_then(Names::open) {
+            self.names = names;
+        }
+    }
+
     /// Reads the lights of this profile, unless others are being read.
     fn read_lights(&mut self, profile: u8) {
         if self.reading.is_none() && self.commands.is_some() {
@@ -68,7 +77,8 @@ impl Applet {
             Update::State(state) => {
                 self.state = Some(state);
                 self.error = None;
-                // They may have been changed in the settings window.
+                // These may have been changed in the settings window.
+                self.read_names();
                 self.read_lights(state.profile);
             }
             Update::Profile(profile) => match &mut self.state {
@@ -175,7 +185,10 @@ impl cosmic::Application for Applet {
                     return cosmic::task::message(cosmic::Action::Surface(destroy_popup(id)));
                 }
             }
-            Message::PopupOpened => self.send(Command::Refresh),
+            Message::PopupOpened => {
+                self.read_names();
+                self.send(Command::Refresh);
+            }
             Message::PopupClosed(id) => {
                 if self.popup == Some(id) {
                     self.popup = None;
@@ -256,7 +269,7 @@ impl cosmic::Application for Applet {
             ));
             for profile in 0..state.enabled {
                 let active = profile == state.profile;
-                let label = text::body(format!("Profile {}", profile + 1)).width(Length::Fill);
+                let label = text::body(self.names.label(profile)).width(Length::Fill);
                 let mut row = widget::row::with_capacity(3)
                     .push(dot(self.colour(profile)))
                     .push(label)

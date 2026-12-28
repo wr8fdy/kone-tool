@@ -79,7 +79,12 @@ Then add "Mouse Profile" in Settings > Desktop > Panel > Configure panel applets
 The mouse announces its own profile button. A switch made by another program
 shows up within a minute, or when the applet is opened.
 
-The window changes nothing until you press "Apply to mouse". It first saves the
+Profiles can have names, which are kept in
+`~/.local/share/kone-tool/profile-names.json`. A profile can be copied to another
+one: its buttons with their macros, sensor and lights. Macros that aren't saved
+on this PC can't be copied, so their buttons stay as they were.
+
+The button, sensor and lights pages change nothing until you press "Apply to mouse". The window first saves the
 old values to `~/.local/share/kone-tool/backups/`, reads the new ones back, and
 restores the old ones if they differ. The lift-off distance is only read back. It won't save a profile without a left
 click.
