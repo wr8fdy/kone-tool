@@ -4,10 +4,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::protocol::{REPORT_LEN, Report, Transport};
+use crate::protocol::{PROFILES, REPORT_LEN, Report, Transport};
 
 /// Kone XP Air connected by cable: ROCCAT and Turtle Beach branded IDs.
 const WIRED_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb2), (0x10f5, 0x5015)];
@@ -15,6 +16,9 @@ const WIRED_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb2), (0x10f5, 0x5015)];
 /// Start of the vendor collection that carries the configuration reports:
 /// usage page 0xFF03, usage 0xFF00, application collection.
 const CONFIG_COLLECTION: [u8; 8] = [0x06, 0x03, 0xff, 0x0a, 0x00, 0xff, 0xa1, 0x01];
+
+/// The panel applet uses the mouse for well under a second at a time.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -88,6 +92,52 @@ fn is_config_interface(descriptor: &[u8]) -> bool {
         .any(|w| w == CONFIG_COLLECTION)
 }
 
+/// Waits for input on a device. Returns false if none came in time.
+fn wait_readable(file: &File, timeout: Duration) -> Result<bool> {
+    let mut poll = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid pollfd, and the count is 1.
+    let n = unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as i32) };
+    if n < 0 {
+        return Err(io::Error::last_os_error()).context("waiting for the mouse");
+    }
+    Ok(n > 0)
+}
+
+/// Changes the mouse announces by itself. Only for listening, so it doesn't
+/// get in the way of a program that is using the mouse.
+pub struct Events(File);
+
+impl Events {
+    pub fn open(info: &DeviceInfo) -> Result<Self> {
+        let file =
+            File::open(&info.node).with_context(|| format!("opening {}", info.node.display()))?;
+        Ok(Self(file))
+    }
+
+    /// Index of the new profile, from 0, or `None` if nothing about the
+    /// profile came in time. Fails once the mouse is unplugged.
+    pub fn next_profile(&mut self, timeout: Duration) -> Result<Option<u8>> {
+        if !wait_readable(&self.0, timeout)? {
+            return Ok(None);
+        }
+        let mut report = [0; 64];
+        let len = io::Read::read(&mut self.0, &mut report).context("reading events")?;
+        Ok(changed_profile(&report[..len]))
+    }
+}
+
+/// `[8, ?, type, profile from 1, ...]`, as documented by the macOS project.
+fn changed_profile(report: &[u8]) -> Option<u8> {
+    match *report {
+        [0x08, _, 0x01 | 0x20, profile @ 1..=PROFILES, ..] => Some(profile - 1),
+        _ => None,
+    }
+}
+
 /// The mouse's own keyboard interface, only for listening.
 pub struct Keyboard(File);
 
@@ -113,18 +163,8 @@ impl Keyboard {
     }
 
     /// Keys held after the next report, or `None` if none came in time.
-    pub fn next(&mut self, timeout: std::time::Duration) -> Result<Option<Vec<u8>>> {
-        let mut poll = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `poll` is one valid pollfd, and the count is 1.
-        let n = unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as i32) };
-        if n < 0 {
-            return Err(io::Error::last_os_error()).context("waiting for keys");
-        }
-        if n == 0 {
+    pub fn next(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        if !wait_readable(&self.0, timeout)? {
             return Ok(None);
         }
         let mut report = [0; 64];
@@ -162,8 +202,13 @@ impl HidRaw {
                 anyhow::anyhow!("opening {}: {e}{hint}", info.node.display())
             })?;
         // Answers carry no request ID, so two programs would read each other's.
-        file.try_lock()
-            .context("another kone-tool is using the mouse; stop it first")?;
+        let start = Instant::now();
+        while let Err(e) = file.try_lock() {
+            if start.elapsed() > LOCK_WAIT {
+                return Err(e).context("another kone-tool is using the mouse; stop it first");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         Ok(Self(file))
     }
 
@@ -201,7 +246,7 @@ impl Transport for HidRaw {
         Ok(buf)
     }
 
-    fn wait(&mut self, time: std::time::Duration) {
+    fn wait(&mut self, time: Duration) {
         std::thread::sleep(time);
     }
 }
@@ -215,6 +260,18 @@ mod tests {
         assert_eq!(held_keys(&[2, 0b10, 0, 0x04, 0, 0x1e]), [0xe1, 0x04, 0x1e]);
         assert!(held_keys(&[2, 0, 0, 0, 0]).is_empty());
         assert!(held_keys(&[]).is_empty());
+    }
+
+    #[test]
+    fn reads_profile_changes() {
+        assert_eq!(changed_profile(&[8, 0, 0x01, 1, 0]), Some(0));
+        assert_eq!(changed_profile(&[8, 0, 0x20, 5, 0]), Some(4));
+        assert_eq!(changed_profile(&[8, 0, 0x20, 6, 0]), None);
+        assert_eq!(changed_profile(&[8, 0, 0x20, 0, 0]), None);
+        // DPI stage, and a profile number on another report.
+        assert_eq!(changed_profile(&[8, 0, 0xb0, 2, 0]), None);
+        assert_eq!(changed_profile(&[3, 0, 0x20, 2, 0]), None);
+        assert_eq!(changed_profile(&[8]), None);
     }
 
     #[test]

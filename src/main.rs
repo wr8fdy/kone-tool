@@ -1,11 +1,3 @@
-mod auto;
-mod backup;
-mod decode;
-mod hid;
-mod protocol;
-mod timers;
-mod windows;
-
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
@@ -15,10 +7,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
-use backup::{Backup, Hex, MacroRecord, Profile, Value};
-use decode::Macro;
-use hid::HidRaw;
-use protocol::{Direct, Mouse, PROFILES, SLOTS};
+use kone_tool::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
+use kone_tool::decode::{self, Macro};
+use kone_tool::hid::{self, HidRaw};
+use kone_tool::protocol::{self, Direct, Mouse, PROFILES, SLOTS};
+use kone_tool::{auto, timers, windows};
 
 /// Thumb T3. Every slot has returned the same data so far.
 const WATCH_SLOT: u8 = 9;

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=Mouse Profile
+Comment=Shows and switches the profile of a ROCCAT Kone XP Air
+Type=Application
+Exec=kone-applet
+Terminal=false
+Categories=COSMIC;
+Keywords=COSMIC;Applet;Mouse;Profile;
+Icon=input-mouse-symbolic
+StartupNotify=true
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=Auto
+X-OverflowPriority=10

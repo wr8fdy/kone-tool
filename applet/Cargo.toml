@@ -1,0 +1,17 @@
+[package]
+name = "kone-applet"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+anyhow = "1.0.105"
+futures = "0.3"
+kone-tool = { path = ".." }
+
+# The revision used by cosmic-applets 1.12.0. libcosmic has no stable releases.
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic"
+rev = "3479b2fdd44c91d573628afd28888beefbb62ddc"
+default-features = false
+features = ["applet", "applet-token", "dbus-config", "multi-window", "tokio", "wayland", "winit"]
