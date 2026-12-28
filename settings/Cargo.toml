@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 
 [dependencies]
 futures = "0.3"
+anyhow = "1"
 kone-tool = { path = ".." }
 
 # The revision used by cosmic-applets 1.12.0. libcosmic has no stable releases.
@@ -14,3 +15,6 @@ git = "https://github.com/pop-os/libcosmic"
 rev = "3479b2fdd44c91d573628afd28888beefbb62ddc"
 default-features = false
 features = ["dbus-config", "multi-window", "tokio", "wayland", "winit"]
+
+[dev-dependencies]
+serde_json = "1"

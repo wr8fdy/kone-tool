@@ -1,15 +1,16 @@
 //! Talks to the mouse on its own threads, so that a window never waits.
 
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
+use crate::actions::{MACRO, has_left_click};
 use crate::backup;
+use crate::decode::record;
 use crate::hid::{self, Events, HidRaw};
-use crate::protocol::{Direct, Mouse};
+use crate::protocol::{Direct, Mouse, with_button};
 
 /// The mouse announces its own profile button, but not a switch made by
 /// another program, and not the battery level.
@@ -28,6 +29,10 @@ pub enum Command {
         old: Vec<u8>,
         new: Vec<u8>,
     },
+    /// Writes an encoded macro and makes its button start it.
+    WriteMacro(Vec<u8>),
+    /// Compares the last started macro with this one.
+    CheckMacro(Vec<u8>),
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +44,8 @@ pub enum Update {
     Profile(u8),
     /// What the mouse holds, also after a write.
     Buttons(u8, Vec<u8>),
+    MacroWritten,
+    MacroChecked(bool),
     /// The mouse is there, but the last request failed.
     Failed(String),
     Unplugged,
@@ -124,6 +131,31 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
             mouse.write_buttons(profile, &new)?;
             return Ok(Update::Buttons(profile, new));
         }
+        Command::WriteMacro(data) => {
+            ensure!(data.len() > 4, "not a macro");
+            let (profile, slot) = (data[3], data[4]);
+            let old = mouse.buttons(profile)?;
+            let new = with_button(&old, slot, MACRO);
+            ensure!(
+                has_left_click(&new),
+                "that button is the only left click of profile {}",
+                profile + 1
+            );
+            mouse.write_macro(&data)?;
+            if record(&old, slot) != MACRO {
+                save_backup(profile, &old)?;
+                mouse
+                    .write_buttons(profile, &new)
+                    .context("the macro is written, but its button wasn't changed")?;
+                send(Update::Buttons(profile, new));
+            }
+            return Ok(Update::MacroWritten);
+        }
+        Command::CheckMacro(data) => {
+            ensure!(data.len() > 4, "not a macro");
+            let held = mouse.macro_slot(data[3], data[4])?;
+            return Ok(Update::MacroChecked(held == data));
+        }
     }
     // `connect` has checked that this holds the profile and their number.
     let profiles = mouse.read(Direct::ActiveProfile)?;
@@ -135,16 +167,8 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
     }))
 }
 
-pub fn backup_dir() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))
-        .context("neither XDG_DATA_HOME nor HOME is set")?;
-    Ok(base.join("kone-tool/backups"))
-}
-
 fn save_backup(profile: u8, buttons: &[u8]) -> Result<()> {
-    let dir = backup_dir()?;
+    let dir = backup::data_dir()?.join("backups");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let file = dir.join(format!("buttons-profile{}-{now}.bin", profile + 1));

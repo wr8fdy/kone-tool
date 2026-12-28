@@ -1,6 +1,7 @@
-//! Settings window for the mouse. Only the buttons page exists so far.
+//! Settings window for the mouse: a buttons page and a macros page.
 
 mod drawing;
+mod macros;
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
@@ -14,19 +15,29 @@ use drawing::Spot;
 use kone_tool::actions::{self, Group, Record};
 use kone_tool::decode::record;
 use kone_tool::link::{self, Command, State, Update};
-use kone_tool::protocol::with_button;
+use kone_tool::protocol::{SLOTS, with_button};
 
 /// First slot of the layer that is active while Easy-Shift is held.
 const SHIFTED: u8 = 15;
 const NO_MOUSE: &str = "No mouse found. Connect the Kone XP Air with its cable; the wireless receiver isn't supported yet.";
 
 fn main() -> cosmic::iced::Result {
-    let settings = Settings::default().size(Size::new(1120.0, 740.0));
+    let settings = Settings::default().size(Size::new(1260.0, 760.0));
     cosmic::app::run::<App>(settings, ())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Buttons,
+    Macros,
 }
 
 struct App {
     core: Core,
+    page: Page,
+    macros: macros::Page,
+    /// A macro is being written or checked.
+    macro_busy: bool,
     commands: Option<Sender<Command>>,
     /// `None` while no mouse is connected.
     state: Option<State>,
@@ -47,6 +58,8 @@ struct App {
 #[derive(Debug, Clone)]
 enum Message {
     Mouse(Update),
+    Page(Page),
+    Macros(macros::Message),
     Profile(u8),
     Input(u8),
     Layer(bool),
@@ -116,11 +129,26 @@ impl App {
                 }
             }
             Update::Buttons(profile, table) => self.loaded(profile, table),
+            Update::MacroWritten => {
+                self.macro_busy = false;
+                self.macros.written();
+            }
+            Update::MacroChecked(same) => {
+                self.macro_busy = false;
+                self.macros.checked(same);
+            }
             Update::Failed(error) => {
+                let error = format!("Failed: {error}");
+                if std::mem::take(&mut self.macro_busy) {
+                    self.macros.status.clone_from(&error);
+                }
                 self.writing = 0;
-                self.status = format!("Failed: {error}");
+                self.status = error;
             }
             Update::Unplugged => {
+                if std::mem::take(&mut self.macro_busy) {
+                    self.macros.status = "Failed: the mouse was unplugged.".into();
+                }
                 self.writing = 0;
                 self.state = None;
                 self.status = NO_MOUSE.into();
@@ -133,11 +161,21 @@ impl App {
     }
 
     fn loaded(&mut self, profile: u8, table: Vec<u8>) {
-        let untouched = self.saved.get(&profile) == self.edited.get(&profile);
-        self.saved.insert(profile, table.clone());
-        if untouched {
-            self.edited.insert(profile, table);
+        // Unsaved edits are kept, on top of what the mouse holds now.
+        let mut edited = table.clone();
+        if let (Some(old), Some(mine)) = (self.saved.get(&profile), self.edited.get(&profile)) {
+            for slot in 0..SLOTS {
+                if record(mine, slot) != record(old, slot) {
+                    edited = with_button(&edited, slot, record(mine, slot));
+                }
+            }
         }
+        if self.writing == 0 {
+            // Undoing would bring back what the mouse no longer holds.
+            self.history.retain(|(p, _)| *p != profile);
+        }
+        self.edited.insert(profile, edited);
+        self.saved.insert(profile, table);
         if self.writing > 0 {
             self.writing -= 1;
             if self.writing == 0 && self.changed().is_empty() {
@@ -204,6 +242,9 @@ impl cosmic::Application for App {
     fn init(core: Core, (): ()) -> (Self, Task<Message>) {
         let mut app = Self {
             core,
+            page: Page::Buttons,
+            macros: macros::Page::open(),
+            macro_busy: false,
             commands: None,
             state: None,
             saved: BTreeMap::new(),
@@ -235,6 +276,23 @@ impl cosmic::Application for App {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Mouse(update) => self.mouse(update),
+            Message::Page(page) => {
+                if page == Page::Macros && self.page != page {
+                    self.macros.aim(self.slot());
+                }
+                self.page = page;
+            }
+            Message::Macros(message) => {
+                let profile = self.state.map_or(0, |s| s.profile);
+                let table = self.saved.get(&profile).map(Vec::as_slice);
+                let command = match self.macros.update(message, profile, table) {
+                    Some(macros::Request::Write(data)) => Command::WriteMacro(data),
+                    Some(macros::Request::Check(data)) => Command::CheckMacro(data),
+                    None => return Task::none(),
+                };
+                self.macro_busy = true;
+                self.send(command);
+            }
             Message::Profile(profile) => self.send(Command::Switch(profile)),
             Message::Input(input) => {
                 self.input = input;
@@ -278,7 +336,44 @@ impl cosmic::Application for App {
             .collect()
     }
 
+    fn dialog(&self) -> Option<Element<'_, Message>> {
+        let dialog = self.macros.dialog(self.state?.profile)?;
+        Some(dialog.map(Message::Macros))
+    }
+
     fn view(&self) -> Element<'_, Message> {
+        let pages = [("Buttons", Page::Buttons), ("Macros", Page::Macros)];
+        let pages = pages.into_iter().map(|(name, page)| {
+            choice(name, page == self.page, Message::Page(page))
+                .width(Length::Fill)
+                .into()
+        });
+        let pages = widget::column::with_children(pages.collect::<Vec<_>>())
+            .spacing(6)
+            .width(Length::Fixed(120.0));
+        let content = match self.page {
+            Page::Buttons => self.buttons_view(),
+            Page::Macros => {
+                let profile = self.state.map_or(0, |s| s.profile);
+                let table = self.state.and_then(|s| self.saved.get(&s.profile));
+                self.macros
+                    .view(profile, table.map(Vec::as_slice), self.busy())
+                    .map(Message::Macros)
+            }
+        };
+        widget::row::with_children(vec![pages.into(), content])
+            .spacing(16)
+            .padding([8, 16, 12, 16])
+            .into()
+    }
+}
+
+impl App {
+    fn busy(&self) -> bool {
+        self.writing > 0 || self.macro_busy
+    }
+
+    fn buttons_view(&self) -> Element<'_, Message> {
         let message = match (self.table(), self.state) {
             (Some(table), _) => return self.buttons_page(table),
             (None, _) if !self.status.is_empty() => &self.status,
@@ -288,9 +383,7 @@ impl cosmic::Application for App {
             .center(Length::Fill)
             .into()
     }
-}
 
-impl App {
     fn buttons_page<'a>(&'a self, table: &'a [u8]) -> Element<'a, Message> {
         let layers = widget::row::with_children(vec![
             text::title3("Buttons").width(Length::Fill).into(),
@@ -300,10 +393,7 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let theme = theme::active();
-        let accent = theme.cosmic().accent_color().color.into_format::<u8>();
-        let accent = format!("#{:02x}{:02x}{:02x}", accent.red, accent.green, accent.blue);
-        let picture = drawing::svg(self.input, &accent).into_bytes();
+        let picture = drawing::svg(self.input, &accent()).into_bytes();
         let picture = svg(svg::Handle::from_memory(picture))
             .width(Length::Fixed(drawing::WIDTH))
             .height(Length::Fixed(drawing::HEIGHT));
@@ -326,7 +416,6 @@ impl App {
             .height(Length::Fill);
         widget::column::with_children(vec![body.into(), self.save_bar()])
             .spacing(12)
-            .padding([8, 16, 12, 16])
             .into()
     }
 
@@ -389,8 +478,11 @@ impl App {
         }
         if self.group == Group::Macro {
             list = list.push(text::body(
-                "Press once to start the macro stored for this button, and again to stop it. Macros can't be edited here yet; use kone-tool write-macro.",
+                "Press once to start the macro stored for this button, and again to stop it. The macros page puts another macro on it.",
             ));
+            list = list.push(
+                widget::button::standard("Open macros").on_press(Message::Page(Page::Macros)),
+            );
         }
         widget::column::with_children(vec![
             text::title4(name).into(),
@@ -405,7 +497,9 @@ impl App {
 
     fn save_bar(&self) -> Element<'_, Message> {
         let changed = self.changed();
-        let status = if self.writing > 0 {
+        let status = if self.macro_busy {
+            "Working on a macro...".into()
+        } else if self.writing > 0 {
             "Saving to the mouse...".into()
         } else if !self.status.is_empty() {
             self.status.clone()
@@ -418,7 +512,7 @@ impl App {
                 list.join(", ")
             )
         };
-        let idle = self.writing == 0;
+        let idle = !self.busy();
         let undo = (idle && !self.history.is_empty()).then_some(Message::Undo);
         let apply = (idle && !changed.is_empty()).then_some(Message::Apply);
         widget::row::with_children(vec![
@@ -434,6 +528,13 @@ impl App {
     }
 }
 
+/// The desktop's accent colour, as CSS writes it.
+fn accent() -> String {
+    let theme = theme::active();
+    let accent = theme.cosmic().accent_color().color.into_format::<u8>();
+    format!("#{:02x}{:02x}{:02x}", accent.red, accent.green, accent.blue)
+}
+
 fn class(on: bool) -> theme::Button {
     if on {
         theme::Button::Suggested
@@ -442,11 +543,11 @@ fn class(on: bool) -> theme::Button {
     }
 }
 
-fn choice<'a>(
+fn choice<'a, M: Clone + 'static>(
     label: impl Into<std::borrow::Cow<'a, str>> + 'a,
     on: bool,
-    message: Message,
-) -> widget::Button<'a, Message> {
+    message: M,
+) -> widget::Button<'a, M> {
     widget::button::custom(text::body(label))
         .class(class(on))
         .padding([6, 12])

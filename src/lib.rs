@@ -5,6 +5,7 @@ pub mod auto;
 pub mod backup;
 pub mod decode;
 pub mod hid;
+pub mod library;
 pub mod link;
 pub mod protocol;
 pub mod timers;

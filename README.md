@@ -60,8 +60,9 @@ Backups contain your macros, which are keystrokes. Don't publish them.
 
 `applet/` is a COSMIC panel applet. It shows the active profile, and clicking it
 switches profiles and shows the battery level. `settings/` is a window that shows
-what every button does and changes it. Building them needs `libxkbcommon-devel`
-(Fedora's name) and downloads several hundred packages:
+what every button does and changes it, and builds and writes macros. Building
+them needs `libxkbcommon-devel` (Fedora's name) and downloads several hundred
+packages:
 
     cargo install --locked --path applet
     cargo install --locked --path settings
@@ -75,7 +76,12 @@ shows up within a minute, or when the applet is opened.
 The window changes nothing until you press "Apply to mouse". It first saves the
 old buttons to `~/.local/share/kone-tool/backups/`, reads the new ones back, and
 restores the old ones if they differ. It won't save a profile without a left
-click. Macros can be put on a button, but not edited there yet.
+click.
+
+Macros are kept in `~/.local/share/kone-tool/macros/`, because the mouse can't
+list the ones it holds. The files are the same as for `write-macro`; `.bin`
+records read from a mouse work too, but can't be edited. Writing one to a button
+replaces the macro stored there, and the mouse can't give the old one back.
 
 Later ideas are in [docs/IDEAS.md](docs/IDEAS.md).
 

@@ -3037,9 +3037,11 @@ dependencies = [
 name = "kone-settings"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "futures",
  "kone-tool",
  "libcosmic",
+ "serde_json",
 ]
 
 [[package]]

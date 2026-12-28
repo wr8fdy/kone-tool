@@ -61,7 +61,7 @@ impl Applet {
             },
             Update::Failed(error) => self.error = Some(error),
             // Only asked for by the settings window.
-            Update::Buttons(..) => {}
+            Update::Buttons(..) | Update::MacroWritten | Update::MacroChecked(_) => {}
             Update::Unplugged => {
                 self.state = None;
                 self.error = None;

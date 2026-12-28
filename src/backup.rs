@@ -74,6 +74,15 @@ impl TryFrom<String> for Hex {
     }
 }
 
+/// Where the programs keep backups and macros.
+pub fn data_dir() -> Result<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))
+        .context("neither XDG_DATA_HOME nor HOME is set")?;
+    Ok(base.join("kone-tool"))
+}
+
 /// Creates a file only the owner can read; fails if it already exists.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()

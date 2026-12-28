@@ -2,30 +2,32 @@
 //! because the mouse runs only one macro at a time.
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::decode::{EVENTS_LEN, Event, Macro, Pause, Playback, TICKS_PER_SECOND, key_code};
+use crate::decode::{
+    EVENTS_LEN, Event, Macro, Pause, Playback, TICKS_PER_SECOND, key_code, key_name,
+};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MacroFile {
     pub name: String,
     #[serde(default)]
     pub group: String,
     /// Keys that repeat, each at its own pace.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timers: Vec<Timer>,
     /// Or an exact sequence, which is then looped.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<Step>,
     /// Or keys pressed in turn, with uneven pauses.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub random: Option<Random>,
 }
 
 /// The mouse can't pick random numbers, so the pauses are picked here and the
 /// macro's memory is filled with as many rounds as fit.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Random {
     pub keys: Vec<String>,
@@ -38,7 +40,7 @@ pub struct Random {
     pub seed: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
     pub key: String,
@@ -47,7 +49,7 @@ pub struct Step {
     pub after_ms: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Timer {
     pub key: String,
@@ -130,7 +132,65 @@ fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
+/// Reads "1 every 100 ms and 2 every 5 s". Other words are ignored.
+pub fn timers_from_text(text: &str) -> Result<Vec<Timer>> {
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut timers = Vec::new();
+    for (i, _) in words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.eq_ignore_ascii_case("every"))
+    {
+        let key = i.checked_sub(1).map(|k| words[k]).unwrap_or_default();
+        let code =
+            key_code(key).with_context(|| format!("unknown key {key:?} before \"every\""))?;
+        let amount = words.get(i + 1).copied().unwrap_or_default();
+        let split = amount
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(amount.len());
+        let (number, unit) = amount.split_at(split);
+        let unit = match unit {
+            "" => words.get(i + 2).copied().unwrap_or_default(),
+            unit => unit,
+        };
+        let scale = match unit.trim_end_matches('.').to_lowercase().as_str() {
+            "ms" | "millisecond" | "milliseconds" => 1.0,
+            "s" | "sec" | "second" | "seconds" => 1000.0,
+            _ => bail!("write ms or s after the time for {key}"),
+        };
+        let number: f64 = number
+            .parse()
+            .with_context(|| format!("no time after \"{key} every\""))?;
+        let every_ms = (number * scale).round();
+        ensure!(
+            (20.0..=3_600_000.0).contains(&every_ms),
+            "{key}: use 20 ms to an hour"
+        );
+        timers.push(Timer {
+            key: key_name(code),
+            every_ms: every_ms as u32,
+        });
+    }
+    ensure!(
+        !timers.is_empty(),
+        "write it like \"1 every 100 ms and 2 every 5 s\""
+    );
+    Ok(timers)
+}
+
 impl MacroFile {
+    pub fn with_timers(name: &str, timers: Vec<Timer>) -> Self {
+        Self {
+            name: name.into(),
+            group: "kone-tool".into(),
+            timers,
+            ..Self::default()
+        }
+    }
+
     pub fn build(&self) -> Result<Macro> {
         let events = match (&self.random, self.timers.len(), self.events.len()) {
             (Some(random), 0, 0) => random.events()?,
@@ -354,6 +414,43 @@ mod tests {
             r#"{"name":"x"}"#,
         ] {
             assert!(parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn understands_descriptions() {
+        let read = |t: &str| -> Vec<(String, u32)> {
+            let timers = timers_from_text(t).unwrap();
+            timers.into_iter().map(|t| (t.key, t.every_ms)).collect()
+        };
+        let both = [("1".to_string(), 100), ("2".to_string(), 5000)];
+        assert_eq!(read("1 every 100 ms and 2 every 5 s"), both);
+        assert_eq!(read("press 1 every 100ms, press 2 every 5s"), both);
+        assert_eq!(read("q every 0.5 seconds"), [("Q".to_string(), 500)]);
+        for bad in [
+            "",
+            "every 5 s",
+            "1 every",
+            "1 every 100",
+            "1 every ms",
+            "nope every 5 s",
+            "1 every 5 ms",
+            "1 every 1.2.3 s",
+        ] {
+            assert!(timers_from_text(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn files_survive_saving() {
+        for text in [
+            include_str!("../examples/one-and-two.json"),
+            include_str!("../examples/random.json"),
+            include_str!("../examples/calibration.json"),
+        ] {
+            let file: MacroFile = serde_json::from_str(text).unwrap();
+            let saved = serde_json::to_string(&file).unwrap();
+            assert_eq!(serde_json::from_str::<MacroFile>(&saved).unwrap(), file);
         }
     }
 

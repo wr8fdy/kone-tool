@@ -120,6 +120,13 @@ impl Macro {
 }
 
 impl Macro {
+    /// Bytes of the macro's memory that the events take.
+    pub fn size(&self) -> usize {
+        let long = |long| if long > 0 { 4 } else { 0 };
+        let events = self.events.iter().map(|e| 2 + long(e.pause.long));
+        events.sum::<usize>() + long(self.tail)
+    }
+
     pub fn encode(&self, profile: u8, slot: u8) -> Result<Vec<u8>, String> {
         if self.header_lost {
             return Err("the start of this macro is missing".into());
@@ -156,6 +163,7 @@ impl Macro {
             stream.extend([0, 1]);
             stream.extend(self.tail.to_le_bytes());
         }
+        debug_assert_eq!(stream.len(), self.size());
         // Two zero bytes must remain to mark the end.
         if stream.is_empty() || stream.len() > EVENTS.len() - 2 {
             return Err(format!(
