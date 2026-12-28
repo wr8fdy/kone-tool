@@ -38,7 +38,7 @@ pub const HEIGHT: f32 = 520.0;
 pub const LABEL_HEIGHT: f32 = 52.0;
 pub const LABEL_GAP: f32 = 11.0;
 
-const BODY: &str = include_str!("../data/mouse.svg");
+const BODY: &str = include_str!("../../data/mouse.svg");
 
 /// `accent` is a CSS colour.
 pub fn svg(selected: u8, accent: &str) -> String {

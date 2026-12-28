@@ -3025,11 +3025,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kone"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cosmic-protocols 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "libc",
+ "serde",
+ "serde_json",
+ "toml 1.2.3+spec-1.1.0",
+ "wayland-client",
+ "wayland-protocols",
+]
+
+[[package]]
 name = "kone-applet"
 version = "0.1.0"
 dependencies = [
  "futures",
- "kone-tool",
+ "kone",
  "libcosmic",
 ]
 
@@ -3039,7 +3053,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
- "kone-tool",
+ "kone",
  "libcosmic",
  "serde_json",
 ]
@@ -3050,13 +3064,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "cosmic-protocols 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "libc",
- "serde",
+ "kone",
  "serde_json",
- "toml 1.2.3+spec-1.1.0",
- "wayland-client",
- "wayland-protocols",
 ]
 
 [[package]]

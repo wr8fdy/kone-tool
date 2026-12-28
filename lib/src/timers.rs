@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn example_keeps_both_rhythms() {
         let file: MacroFile =
-            serde_json::from_str(include_str!("../examples/one-and-two.json")).unwrap();
+            serde_json::from_str(include_str!("../../examples/one-and-two.json")).unwrap();
         let m = file.build().unwrap();
         let mut at = 0;
         let (mut ones, mut twos) = (Vec::new(), Vec::new());
@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn random_pauses_stay_in_range() {
-        let text = include_str!("../examples/random.json");
+        let text = include_str!("../../examples/random.json");
         let mut file: MacroFile = serde_json::from_str(text).unwrap();
         let m = file.build().unwrap();
         assert_eq!(file.build().unwrap(), m);
@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn sequences_are_checked() {
         let parse = |s: &str| serde_json::from_str::<MacroFile>(s).unwrap().build();
-        let m = parse(include_str!("../examples/calibration.json")).unwrap();
+        let m = parse(include_str!("../../examples/calibration.json")).unwrap();
         assert_eq!(m.events.len(), 18);
         assert_eq!(
             Macro::decode(&m.encode(4, 25).unwrap()).unwrap().name,
@@ -616,9 +616,9 @@ mod tests {
     #[test]
     fn files_survive_saving() {
         for text in [
-            include_str!("../examples/one-and-two.json"),
-            include_str!("../examples/random.json"),
-            include_str!("../examples/calibration.json"),
+            include_str!("../../examples/one-and-two.json"),
+            include_str!("../../examples/random.json"),
+            include_str!("../../examples/calibration.json"),
         ] {
             let file: MacroFile = serde_json::from_str(text).unwrap();
             let saved = serde_json::to_string(&file).unwrap();

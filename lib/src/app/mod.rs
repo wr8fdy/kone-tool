@@ -1,42 +1,40 @@
-//! Settings window for the mouse.
+//! A settings window without its looks: what it shows, and what happens on
+//! each action. It knows nothing about any toolkit.
+//!
+//! A window keeps one [`Session`], passes it a [`Message`] for everything the
+//! user or the mouse does, and draws what the session holds afterwards. The
+//! fields are public to be read; change them only with messages.
+//!
+//! [`panel::Panel`] is the same for a panel icon.
 
-mod backup;
-mod drawing;
-mod macros;
-mod profile;
-mod recorder;
-mod tuning;
+pub mod backup;
+pub mod chart;
+pub mod drawing;
+pub mod macros;
+pub mod panel;
+pub mod profile;
+pub mod recorder;
+pub mod tuning;
+pub mod words;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::Sender;
 
-use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::{Alignment, Length, Size, Subscription};
-use cosmic::widget::color_picker::ColorPickerUpdate;
-use cosmic::widget::{self, svg, text};
-use cosmic::{ApplicationExt, Element, executor, theme};
-
-use drawing::Spot;
-use kone_tool::actions::{self, Group, Record};
-use kone_tool::backup::Backup;
-use kone_tool::copy;
-use kone_tool::decode::record;
-use kone_tool::link::{self, Block, Command, State, Update};
-use kone_tool::protocol::{PROFILES, SLOTS, with_button};
-use kone_tool::settings::{self, Settings as Tuning};
-use kone_tool::whole::{self, Now};
+use crate::actions::{self, Group, Record};
+use crate::backup::Backup;
+use crate::copy;
+use crate::decode::record;
+use crate::link::{Block, Command, State, Update};
+use crate::protocol::{PROFILES, SLOTS, with_button};
+use crate::settings::{self, Settings as Tuning};
+use crate::whole::{self, Now};
 
 /// First slot of the layer that is active while Easy-Shift is held.
-const SHIFTED: u8 = 15;
-const NO_MOUSE: &str = "No mouse found. Connect the Kone XP Air with its cable; the wireless receiver isn't supported yet.";
-
-fn main() -> cosmic::iced::Result {
-    let settings = Settings::default().size(Size::new(1260.0, 760.0));
-    cosmic::app::run::<App>(settings, ())
-}
+pub const SHIFTED: u8 = 15;
+pub const NO_MOUSE: &str = "No mouse found. Connect the Kone XP Air with its cable; the wireless receiver isn't supported yet.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Page {
+pub enum Page {
     Profile,
     Buttons,
     Macros,
@@ -46,14 +44,15 @@ enum Page {
 }
 
 /// What is saved as one piece, and in which profile.
-type Key = (Block, u8);
+pub type Key = (Block, u8);
 const LIFT_OFF: Key = (Block::LiftOff, 0);
 
 /// Something that the mouse is busy with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Work {
-    label: &'static str,
-    progress: Option<f32>,
+    pub label: &'static str,
+    /// Up to 1, if it is known.
+    pub progress: Option<f32>,
 }
 
 /// Several pieces that are being written, one after the other.
@@ -99,83 +98,246 @@ struct Edit {
     before: Vec<u8>,
 }
 
-struct App {
-    core: Core,
-    page: Page,
-    profile: profile::Page,
-    backup: backup::Page,
+impl Work {
+    /// Up to 1, while it says something. Once all parts are sent, the button of
+    /// a macro is still to be set.
+    pub fn part(&self) -> Option<f32> {
+        self.progress.filter(|p| *p < 1.0)
+    }
+
+    /// Such as "Writing the macro, 45%".
+    pub fn text(&self) -> String {
+        match self.part() {
+            Some(part) => format!("{}, {:.0}%", self.label, part * 100.0),
+            None => format!("{}...", self.label),
+        }
+    }
+}
+
+/// A question with two answers.
+#[derive(Debug, Clone)]
+pub struct Dialog {
+    pub title: String,
+    pub body: String,
+    /// The answer that changes something. The other one is "Cancel".
+    pub action: &'static str,
+    pub confirm: Message,
+    pub cancel: Message,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// What `link::start` reports.
+    Mouse(Update),
+    /// Show another page.
+    Page(Page),
+    Copy(profile::Message),
+    Backup(backup::Message),
+    Macros(macros::Message),
+    Tuning(tuning::Message),
+    /// Switch the mouse to this profile.
+    Profile(u8),
+    /// Select a button.
+    Input(u8),
+    /// Show what the buttons do while Easy-Shift is held.
+    Layer(bool),
+    Group(Group),
+    /// Give the selected button something else to do.
+    Assign(Record),
+    Undo,
+    Apply,
+}
+
+pub struct Session {
+    pub page: Page,
+    pub profile: profile::Page,
+    pub backup: backup::Page,
     /// At most one of these is going on.
     job: Option<Job>,
     reading: Option<Reading>,
-    macros: macros::Page,
+    pub macros: macros::Page,
     /// What is being done with a macro, and how much of it is done.
     macro_work: Option<Work>,
     commands: Option<Sender<Command>>,
     /// `None` while no mouse is connected.
-    state: Option<State>,
+    pub state: Option<State>,
     /// As the mouse holds it, and as edited here.
     saved: BTreeMap<Key, Vec<u8>>,
     edited: BTreeMap<Key, Vec<u8>>,
     history: Vec<Edit>,
     /// A slider is being moved, which is undone as one step.
     sliding: bool,
-    picker: tuning::Picker,
     /// Stage chosen with the mouse's buttons, and its profile. The settings
     /// read from the mouse still name the stored one.
     live_stage: Option<(u8, u8)>,
     /// Input, 0 to 14, and whether the Easy-Shift layer is shown.
-    input: u8,
-    shifted: bool,
-    group: Group,
+    pub input: u8,
+    pub shifted: bool,
+    pub group: Group,
     /// Pieces that are being written.
     writing: usize,
-    status: String,
+    pub status: String,
 }
 
-#[derive(Debug, Clone)]
-enum Message {
-    Mouse(Update),
-    Page(Page),
-    Copy(profile::Message),
-    Backup(backup::Message),
-    Macros(macros::Message),
-    Tuning(tuning::Message),
-    Profile(u8),
-    Input(u8),
-    Layer(bool),
-    Group(Group),
-    Assign(Record),
-    Undo,
-    Apply,
-}
+impl Session {
+    /// With the names, macros and backups on this PC.
+    pub fn open() -> Self {
+        Self {
+            page: Page::Buttons,
+            profile: profile::Page::open(),
+            backup: backup::Page::open(),
+            job: None,
+            reading: None,
+            macros: macros::Page::open(),
+            macro_work: None,
+            commands: None,
+            state: None,
+            saved: BTreeMap::new(),
+            edited: BTreeMap::new(),
+            history: Vec::new(),
+            sliding: false,
+            live_stage: None,
+            input: 9,
+            shifted: false,
+            group: Group::Mouse,
+            writing: 0,
+            status: String::new(),
+        }
+    }
 
-impl App {
+    pub fn update(&mut self, message: Message) {
+        match message {
+            Message::Mouse(update) => self.mouse(update),
+            Message::Page(page) => {
+                if page == Page::Macros && self.page != page {
+                    self.macros.aim(self.slot());
+                }
+                if page != Page::Macros {
+                    self.macros.stop();
+                }
+                self.page = page;
+                self.show_profile();
+            }
+            Message::Tuning(message) => self.tune(message),
+            Message::Copy(message) => self.copy(message),
+            Message::Backup(message) => self.back_up(message),
+            Message::Macros(message) => {
+                let profile = self.state.map_or(0, |s| s.profile);
+                let table = self.saved.get(&(Block::Buttons, profile));
+                let table = table.map(Vec::as_slice);
+                let request = self.macros.update(message, profile, table);
+                let label = match &request {
+                    Some(macros::Request::Write { .. }) => "Writing the macro",
+                    Some(macros::Request::Read) => "Reading the macro",
+                    _ => "Checking the macro",
+                };
+                let command = match request {
+                    Some(macros::Request::Write { data, button }) => {
+                        Command::WriteMacro { data, button }
+                    }
+                    Some(macros::Request::Read) => Command::ReadMacro,
+                    Some(macros::Request::Check(data)) => Command::CheckMacro(data),
+                    None => return,
+                };
+                self.macro_work = Some(Work {
+                    label,
+                    progress: None,
+                });
+                self.send(command);
+            }
+            Message::Profile(profile) => self.send(Command::Switch(profile)),
+            Message::Input(input) => {
+                self.input = input;
+                self.follow();
+            }
+            Message::Layer(shifted) => {
+                self.shifted = shifted;
+                self.follow();
+            }
+            Message::Group(group) => self.group = group,
+            Message::Assign(action) => self.assign(action),
+            Message::Undo => {
+                if let Some(edit) = self.history.pop() {
+                    self.edited.insert(edit.key, edit.before);
+                    self.sliding = false;
+                    self.page = edit.page;
+                    self.status.clear();
+                    self.follow();
+                }
+            }
+            Message::Apply => self.apply(),
+        }
+    }
+
+    /// What the mouse is busy with. Nothing else can be written meanwhile.
+    pub fn work(&self) -> Option<Work> {
+        self.macro_work.or((self.writing > 0).then_some(Work {
+            label: "Saving to the mouse",
+            progress: None,
+        }))
+    }
+
+    pub fn lift_off(&self) -> Option<u8> {
+        self.edited.get(&LIFT_OFF)?.first().copied()
+    }
+
+    /// What the mouse holds for the shown profile, without unsaved changes.
+    pub fn saved_table(&self) -> Option<&[u8]> {
+        let key = (Block::Buttons, self.state?.profile);
+        self.saved.get(&key).map(Vec::as_slice)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.work().is_none() && !self.history.is_empty()
+    }
+
+    pub fn can_apply(&self) -> bool {
+        self.work().is_none() && !self.changed().is_empty()
+    }
+
+    /// Whether the changes are on the mouse, for the pages that have some.
+    pub fn save_status(&self) -> String {
+        let changed = self.changed();
+        if !self.status.is_empty() {
+            self.status.clone()
+        } else if changed.is_empty() {
+            "Everything is saved on the mouse.".into()
+        } else {
+            format!("Not on the mouse yet: changes in {}.", places(&changed))
+        }
+    }
+
+    /// The question to ask before going on, if there is one.
+    pub fn dialog(&self) -> Option<Dialog> {
+        self.profile
+            .dialog()
+            .or_else(|| self.backup.dialog(&self.profile.names))
+            .or_else(|| self.macros.dialog(self.state?.profile))
+    }
+
     fn send(&self, command: Command) {
         if let Some(commands) = &self.commands {
             let _ = commands.send(command);
         }
     }
 
-    fn slot(&self) -> u8 {
+    pub fn slot(&self) -> u8 {
         self.input + if self.shifted { SHIFTED } else { 0 }
     }
 
-    fn table(&self) -> Option<&Vec<u8>> {
+    pub fn table(&self) -> Option<&Vec<u8>> {
         self.edited.get(&(Block::Buttons, self.state?.profile))
     }
 
-    fn tuning(&self) -> Option<anyhow::Result<Tuning>> {
+    pub fn tuning(&self) -> Option<anyhow::Result<Tuning>> {
         let key = (Block::Settings, self.state?.profile);
         Some(Tuning::new(self.edited.get(&key)?.clone()))
     }
 
-    /// Shows what the selected button and light hold now.
+    /// Shows what the selected button does now.
     fn follow(&mut self) {
         if let Some(table) = self.table() {
             self.group = Group::of(record(table, self.slot()));
-        }
-        if let Some(Ok(tuning)) = self.tuning() {
-            self.picker.follow(&tuning);
         }
     }
 
@@ -216,7 +378,7 @@ impl App {
     }
 
     /// Why nothing can be copied now.
-    fn copy_blocked(&self) -> Option<&'static str> {
+    pub fn copy_blocked(&self) -> Option<&'static str> {
         let Some((from, to)) = self.copy_from_to() else {
             return Some("There is no other profile to copy to.");
         };
@@ -415,7 +577,7 @@ impl App {
     }
 
     /// Why nothing can be restored now.
-    fn restore_blocked(&self) -> Option<&'static str> {
+    pub fn restore_blocked(&self) -> Option<&'static str> {
         if self.state.is_none() {
             return Some(NO_MOUSE);
         }
@@ -514,7 +676,7 @@ impl App {
         self.start_job(Goal::Restore, question.plan.steps.clone());
     }
 
-    fn changed(&self) -> Vec<Key> {
+    pub fn changed(&self) -> Vec<Key> {
         let differs = |(key, data): &(&Key, &Vec<u8>)| self.saved.get(key) != Some(data);
         self.edited
             .iter()
@@ -680,7 +842,7 @@ impl App {
         }
     }
 
-    fn tune(&mut self, message: tuning::Message) -> Task<Message> {
+    fn tune(&mut self, message: tuning::Message) {
         match message {
             tuning::Message::Set(change) => self.change(change, false),
             tuning::Message::Slide(change) => self.change(change, true),
@@ -689,24 +851,7 @@ impl App {
                 self.sliding = false;
                 self.edit(LIFT_OFF, vec![height]);
             }
-            tuning::Message::PickLight(light) => {
-                self.sliding = false;
-                self.picker.light = light;
-                self.follow();
-            }
-            tuning::Message::Picker(update) => {
-                let finished = matches!(update, ColorPickerUpdate::ActionFinished);
-                let (task, colour) = self.picker.update(update);
-                if let Some(rgb) = colour {
-                    self.change(tuning::Change::Light(self.picker.light, rgb), true);
-                }
-                if finished {
-                    self.sliding = false;
-                }
-                return task;
-            }
         }
-        Task::none()
     }
 
     fn apply(&mut self) {
@@ -754,448 +899,6 @@ fn rebase(block: Block, now: &[u8], old: &[u8], mine: &[u8]) -> Vec<u8> {
     }
 }
 
-impl cosmic::Application for App {
-    type Executor = executor::Default;
-    type Flags = ();
-    type Message = Message;
-    const APP_ID: &'static str = "io.github.wr8fdy.KoneSettings";
-
-    fn core(&self) -> &Core {
-        &self.core
-    }
-
-    fn core_mut(&mut self) -> &mut Core {
-        &mut self.core
-    }
-
-    fn init(core: Core, (): ()) -> (Self, Task<Message>) {
-        let mut app = Self {
-            core,
-            page: Page::Buttons,
-            profile: profile::Page::open(),
-            backup: backup::Page::open(),
-            job: None,
-            reading: None,
-            macros: macros::Page::open(),
-            macro_work: None,
-            commands: None,
-            state: None,
-            saved: BTreeMap::new(),
-            edited: BTreeMap::new(),
-            history: Vec::new(),
-            sliding: false,
-            picker: tuning::Picker::new(None, [0; 3]),
-            live_stage: None,
-            input: 9,
-            shifted: false,
-            group: Group::Mouse,
-            writing: 0,
-            status: String::new(),
-        };
-        app.set_header_title("Kone XP Air".into());
-        let title = match app.core.main_window_id() {
-            Some(id) => app.set_window_title("Kone XP Air".into(), id),
-            None => Task::none(),
-        };
-        (app, title)
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        let mouse = Subscription::run(|| {
-            let (sender, receiver) = futures::channel::mpsc::unbounded();
-            link::start(move |update| sender.unbounded_send(update).is_ok());
-            receiver
-        })
-        .map(Message::Mouse);
-        if !self.macros.recording() {
-            return mouse;
-        }
-        let keys = cosmic::iced::event::listen_with(macros::listen).map(Message::Macros);
-        Subscription::batch([mouse, keys])
-    }
-
-    fn update(&mut self, message: Message) -> Task<Message> {
-        match message {
-            Message::Mouse(update) => self.mouse(update),
-            Message::Page(page) => {
-                if page == Page::Macros && self.page != page {
-                    self.macros.aim(self.slot());
-                }
-                if page != Page::Macros {
-                    self.macros.stop();
-                    self.core.set_keyboard_nav(true);
-                }
-                self.page = page;
-                self.show_profile();
-            }
-            Message::Tuning(message) => return self.tune(message),
-            Message::Copy(message) => self.copy(message),
-            Message::Backup(message) => self.back_up(message),
-            Message::Macros(message) => {
-                let profile = self.state.map_or(0, |s| s.profile);
-                let table = self.saved.get(&(Block::Buttons, profile));
-                let table = table.map(Vec::as_slice);
-                let request = self.macros.update(message, profile, table);
-                // Tab and Escape are for the macro while one is recorded.
-                self.core.set_keyboard_nav(!self.macros.recording());
-                let label = match &request {
-                    Some(macros::Request::Write { .. }) => "Writing the macro",
-                    Some(macros::Request::Read) => "Reading the macro",
-                    _ => "Checking the macro",
-                };
-                let command = match request {
-                    Some(macros::Request::Write { data, button }) => {
-                        Command::WriteMacro { data, button }
-                    }
-                    Some(macros::Request::Read) => Command::ReadMacro,
-                    Some(macros::Request::Check(data)) => Command::CheckMacro(data),
-                    None => return Task::none(),
-                };
-                self.macro_work = Some(Work {
-                    label,
-                    progress: None,
-                });
-                self.send(command);
-            }
-            Message::Profile(profile) => self.send(Command::Switch(profile)),
-            Message::Input(input) => {
-                self.input = input;
-                self.follow();
-            }
-            Message::Layer(shifted) => {
-                self.shifted = shifted;
-                self.follow();
-            }
-            Message::Group(group) => self.group = group,
-            Message::Assign(action) => self.assign(action),
-            Message::Undo => {
-                if let Some(edit) = self.history.pop() {
-                    self.edited.insert(edit.key, edit.before);
-                    self.sliding = false;
-                    self.page = edit.page;
-                    self.status.clear();
-                    self.follow();
-                }
-            }
-            Message::Apply => self.apply(),
-        }
-        Task::none()
-    }
-
-    fn header_center(&self) -> Vec<Element<'_, Message>> {
-        let Some(state) = self.state else {
-            return Vec::new();
-        };
-        (0..state.enabled)
-            .map(|p| {
-                let on = p == state.profile;
-                choice(self.profile.names.label(p), on, Message::Profile(p)).into()
-            })
-            .collect()
-    }
-
-    fn header_end(&self) -> Vec<Element<'_, Message>> {
-        let battery = self.state.and_then(|s| s.battery);
-        battery
-            .map(|b| text::body(format!("Battery {b}%")).into())
-            .into_iter()
-            .collect()
-    }
-
-    fn dialog(&self) -> Option<Element<'_, Message>> {
-        if let Some(dialog) = self.profile.dialog() {
-            return Some(dialog.map(Message::Copy));
-        }
-        if let Some(dialog) = self.backup.dialog(&self.profile.names) {
-            return Some(dialog.map(Message::Backup));
-        }
-        let dialog = self.macros.dialog(self.state?.profile)?;
-        Some(dialog.map(Message::Macros))
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        let pages = [
-            ("Profile", Page::Profile),
-            ("Buttons", Page::Buttons),
-            ("Macros", Page::Macros),
-            ("Sensor", Page::Sensor),
-            ("Lights", Page::Lights),
-            ("Backup", Page::Backup),
-        ];
-        let pages = pages.into_iter().map(|(name, page)| {
-            choice(name, page == self.page, Message::Page(page))
-                .width(Length::Fill)
-                .into()
-        });
-        let pages = widget::column::with_children(pages.collect::<Vec<_>>())
-            .spacing(6)
-            .width(Length::Fixed(120.0));
-        let content = match self.page {
-            Page::Profile => match self.state {
-                Some(state) => self
-                    .profile
-                    .view(
-                        state.profile,
-                        state.enabled,
-                        self.copy_blocked(),
-                        self.work(),
-                    )
-                    .map(Message::Copy),
-                None => self.waiting(None),
-            },
-            Page::Buttons => self.buttons_view(),
-            Page::Macros => {
-                let profile = self.state.map_or(0, |s| s.profile);
-                let table = self.saved.get(&(Block::Buttons, profile));
-                self.macros
-                    .view(profile, table.map(Vec::as_slice), self.work())
-                    .map(Message::Macros)
-            }
-            Page::Sensor | Page::Lights => self.tuning_view(),
-            Page::Backup => self
-                .backup
-                .view(self.state.is_some(), self.restore_blocked(), self.work())
-                .map(Message::Backup),
-        };
-        widget::row::with_children(vec![pages.into(), content])
-            .spacing(16)
-            .padding([8, 16, 12, 16])
-            .into()
-    }
-}
-
-impl App {
-    fn work(&self) -> Option<Work> {
-        self.macro_work.or((self.writing > 0).then_some(Work {
-            label: "Saving to the mouse",
-            progress: None,
-        }))
-    }
-
-    fn buttons_view(&self) -> Element<'_, Message> {
-        match self.table() {
-            Some(table) => self.buttons_page(table),
-            None => self.waiting(None),
-        }
-    }
-
-    fn tuning_view(&self) -> Element<'_, Message> {
-        let tuning = match self.tuning() {
-            Some(Ok(tuning)) => tuning,
-            Some(Err(e)) => {
-                return self.waiting(Some(format!("Can't show these settings: {e:#}.")));
-            }
-            None => return self.waiting(None),
-        };
-        let lift_off = self.edited.get(&LIFT_OFF).and_then(|d| d.first().copied());
-        let content = match self.page {
-            Page::Lights => tuning::lights(&tuning, &self.picker),
-            _ => tuning::sensor(&tuning, lift_off),
-        };
-        widget::column::with_children(vec![content.map(Message::Tuning), self.save_bar()])
-            .spacing(12)
-            .into()
-    }
-
-    /// Fills a page that has nothing to show yet.
-    fn waiting(&self, problem: Option<String>) -> Element<'_, Message> {
-        let message = match problem {
-            Some(problem) => problem,
-            None if !self.status.is_empty() => self.status.clone(),
-            None => "Reading the mouse...".into(),
-        };
-        widget::container(text::body(message))
-            .center(Length::Fill)
-            .into()
-    }
-
-    fn buttons_page<'a>(&'a self, table: &'a [u8]) -> Element<'a, Message> {
-        let layers = widget::row::with_children(vec![
-            text::title3("Buttons").width(Length::Fill).into(),
-            choice("Normal", !self.shifted, Message::Layer(false)).into(),
-            choice("Easy-Shift held", self.shifted, Message::Layer(true)).into(),
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let picture = drawing::svg(self.input, &accent()).into_bytes();
-        let picture = svg(svg::Handle::from_memory(picture))
-            .width(Length::Fixed(drawing::WIDTH))
-            .height(Length::Fixed(drawing::HEIGHT));
-        let mouse = widget::row::with_children(vec![
-            self.labels(&drawing::LEFT, table),
-            picture.into(),
-            self.labels(&drawing::RIGHT, table),
-        ]);
-        let left = widget::column::with_children(vec![
-            layers.into(),
-            widget::scrollable(widget::container(mouse).center_x(Length::Fill))
-                .height(Length::Fill)
-                .into(),
-        ])
-        .spacing(16)
-        .width(Length::Fill);
-
-        let body = widget::row::with_children(vec![left.into(), self.choices(table)])
-            .spacing(24)
-            .height(Length::Fill);
-        widget::column::with_children(vec![body.into(), self.save_bar()])
-            .spacing(12)
-            .into()
-    }
-
-    fn labels<'a>(&'a self, spots: &'static [Spot], table: &[u8]) -> Element<'a, Message> {
-        let base = self.slot() - self.input;
-        let profile = self.state.map_or(0, |s| s.profile);
-        let labels = spots.iter().map(|s| {
-            let slot = base + s.slot;
-            let action = self.macros.describe(profile, slot, record(table, slot));
-            let content = widget::column::with_children(vec![
-                text::caption(s.name).into(),
-                text::body(action).into(),
-            ]);
-            widget::button::custom(content)
-                .class(class(s.slot == self.input))
-                .padding([6, 12])
-                .width(Length::Fixed(190.0))
-                .height(Length::Fixed(drawing::LABEL_HEIGHT))
-                .on_press(Message::Input(s.slot))
-                .into()
-        });
-        widget::column::with_children(labels.collect::<Vec<_>>())
-            .spacing(drawing::LABEL_GAP)
-            .into()
-    }
-
-    fn choices<'a>(&'a self, table: &[u8]) -> Element<'a, Message> {
-        let now = record(table, self.slot());
-        let profile = self.state.map_or(0, |s| s.profile);
-        let name_now = self.macros.describe(profile, self.slot(), now);
-        let name = drawing::LEFT
-            .iter()
-            .chain(&drawing::RIGHT)
-            .find(|s| s.slot == self.input)
-            .map_or("", |s| s.name);
-        let layer = if self.shifted {
-            "With Easy-Shift held"
-        } else {
-            "Now"
-        };
-        let mut groups = widget::column::with_capacity(2).spacing(6);
-        for part in Group::ALL.chunks(3) {
-            let buttons = part
-                .iter()
-                .map(|&g| choice(g.name(), g == self.group, Message::Group(g)).into());
-            groups =
-                groups.push(widget::row::with_children(buttons.collect::<Vec<_>>()).spacing(6));
-        }
-        let mut list = widget::column::with_capacity(16)
-            .spacing(6)
-            // Keeps the scrollbar off the buttons.
-            .padding([0, 14, 0, 0]);
-        for pair in self.group.choices().chunks(2) {
-            let mut row = widget::row::with_capacity(2).spacing(6);
-            for &action in pair {
-                let button = choice(
-                    actions::describe(action),
-                    action == now,
-                    Message::Assign(action),
-                );
-                row = row.push(button.width(Length::Fill));
-            }
-            list = list.push(row);
-        }
-        if self.group == Group::Macro {
-            list = list.push(text::body(
-                "Runs the macro stored for this button. The macros page puts another macro on it, also one that runs once per press.",
-            ));
-            list = list.push(
-                widget::button::standard("Open macros").on_press(Message::Page(Page::Macros)),
-            );
-        }
-        widget::column::with_children(vec![
-            text::title4(name).into(),
-            text::body(format!("{layer}: {name_now}")).into(),
-            groups.into(),
-            widget::scrollable(list).height(Length::Fill).into(),
-        ])
-        .spacing(12)
-        .width(Length::Fixed(300.0))
-        .into()
-    }
-
-    fn save_bar(&self) -> Element<'_, Message> {
-        let changed = self.changed();
-        let status = if !self.status.is_empty() {
-            self.status.clone()
-        } else if changed.is_empty() {
-            "Everything is saved on the mouse.".into()
-        } else {
-            format!("Not on the mouse yet: changes in {}.", places(&changed))
-        };
-        let work = self.work();
-        let idle = work.is_none();
-        let undo = (idle && !self.history.is_empty()).then_some(Message::Undo);
-        let apply = (idle && !changed.is_empty()).then_some(Message::Apply);
-        widget::row::with_children(vec![
-            state(work, status),
-            widget::button::standard("Undo").on_press_maybe(undo).into(),
-            widget::button::suggested("Apply to mouse")
-                .on_press_maybe(apply)
-                .into(),
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
-    }
-}
-
-/// A titled box, with a note and buttons next to the title.
-fn group<'a, M: Clone + 'static>(
-    title: &'static str,
-    note: impl Into<String>,
-    buttons: impl IntoIterator<Item = Element<'a, M>>,
-    content: Element<'a, M>,
-) -> Element<'a, M> {
-    let mut top = vec![
-        text::heading(title).into(),
-        text::body(note.into()).width(Length::Fill).into(),
-    ];
-    top.extend(buttons);
-    let top = widget::row::with_children(top)
-        .spacing(8)
-        .align_y(Alignment::Center);
-    widget::container(widget::column::with_children(vec![top.into(), content]).spacing(10))
-        .class(theme::Container::Card)
-        .padding(12)
-        .width(Length::Fill)
-        .into()
-}
-
-/// The status line, or what is going on with a bar that moves.
-fn state<'a, M: Clone + 'a>(work: Option<Work>, status: impl Into<String>) -> Element<'a, M> {
-    let Some(work) = work else {
-        return text::body(status.into()).width(Length::Fill).into();
-    };
-    // Once all parts are sent, the button is still to be set.
-    let part = work.progress.filter(|p| *p < 1.0);
-    let label = match part {
-        Some(part) => format!("{}, {:.0}%", work.label, part * 100.0),
-        None => format!("{}...", work.label),
-    };
-    let bar = part.map_or_else(widget::indeterminate_linear, widget::determinate_linear);
-    widget::row::with_children(vec![
-        text::body(label).width(Length::Fixed(190.0)).into(),
-        bar.width(Length::Fixed(220.0)).into(),
-        text::caption("Don't unplug the mouse.")
-            .width(Length::Fill)
-            .into(),
-    ])
-    .spacing(12)
-    .align_y(Alignment::Center)
-    .into()
-}
-
 /// Where the changes are, such as "profile 1, profile 3 and lift-off distance".
 fn places(changed: &[Key]) -> String {
     let mut names: Vec<String> = changed
@@ -1214,40 +917,14 @@ fn places(changed: &[Key]) -> String {
     }
 }
 
-/// The desktop's accent colour, as CSS writes it.
-fn accent() -> String {
-    let theme = theme::active();
-    let accent = theme.cosmic().accent_color().color.into_format::<u8>();
-    format!("#{:02x}{:02x}{:02x}", accent.red, accent.green, accent.blue)
-}
-
-fn class(on: bool) -> theme::Button {
-    if on {
-        theme::Button::Suggested
-    } else {
-        theme::Button::Standard
-    }
-}
-
-fn choice<'a, M: Clone + 'static>(
-    label: impl Into<std::borrow::Cow<'a, str>> + 'a,
-    on: bool,
-    message: M,
-) -> widget::Button<'a, M> {
-    widget::button::custom(text::body(label))
-        .class(class(on))
-        .padding([6, 12])
-        .on_press(message)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kone_tool::settings::RATES;
+    use crate::settings::RATES;
     use tuning::{Change, Message as M};
 
-    fn app() -> App {
-        let (mut app, _) = <App as cosmic::Application>::init(Core::default(), ());
+    fn app() -> Session {
+        let mut app = Session::open();
         app.page = Page::Sensor;
         app.mouse(Update::State(State {
             profile: 4,
@@ -1267,11 +944,11 @@ mod tests {
             .collect()
     }
 
-    fn undo(app: &mut App) {
-        let _ = cosmic::Application::update(app, Message::Undo);
+    fn undo(app: &mut Session) {
+        app.update(Message::Undo);
     }
 
-    fn dpi(app: &App, stage: usize) -> u16 {
+    fn dpi(app: &Session, stage: usize) -> u16 {
         app.tuning().unwrap().unwrap().dpi(stage)
     }
 
@@ -1279,11 +956,11 @@ mod tests {
     fn undoes_a_slider_movement_in_one_step() {
         let mut app = app();
         for v in [500, 900, 1300] {
-            let _ = app.tune(M::Slide(Change::Dpi(0, v)));
+            app.tune(M::Slide(Change::Dpi(0, v)));
         }
-        let _ = app.tune(M::Released);
-        let _ = app.tune(M::Slide(Change::Dpi(0, 2000)));
-        let _ = app.tune(M::Released);
+        app.tune(M::Released);
+        app.tune(M::Slide(Change::Dpi(0, 2000)));
+        app.tune(M::Released);
         assert_eq!((dpi(&app, 0), app.history.len()), (2000, 2));
         app.page = Page::Buttons;
         undo(&mut app);
@@ -1295,8 +972,8 @@ mod tests {
     #[test]
     fn says_what_is_not_saved_until_it_is_written() {
         let mut app = app();
-        let _ = app.tune(M::Set(Change::Rate(0)));
-        let _ = app.tune(M::LiftOff(1));
+        app.tune(M::Set(Change::Rate(0)));
+        app.tune(M::LiftOff(1));
         assert_eq!(
             places(&app.changed()),
             "profile 5 and the lift-off distance"
@@ -1314,7 +991,7 @@ mod tests {
     #[test]
     fn keeps_edits_when_the_mouse_changes_its_stage() {
         let mut app = app();
-        let _ = app.tune(M::Set(Change::Rate(0)));
+        app.tune(M::Set(Change::Rate(0)));
         let mut now = Tuning::new(real()).unwrap();
         now.select_stage(3);
         app.mouse(Update::Data(Block::Settings, 4, now.bytes().to_vec()));
@@ -1323,7 +1000,7 @@ mod tests {
     }
 
     fn table(profile: u8, buttons: &[(u8, Record)]) -> Vec<u8> {
-        let mut table = vec![0; kone_tool::protocol::BUTTONS_LEN];
+        let mut table = vec![0; crate::protocol::BUTTONS_LEN];
         table[..3].copy_from_slice(&[0x07, 125, profile]);
         let click = with_button(&table, 0, [0, 0, 1, 1]);
         let add = |t: Vec<u8>, &(slot, r): &(u8, Record)| with_button(&t, slot, r);
@@ -1333,16 +1010,16 @@ mod tests {
     fn settings_of(profile: u8, dpi: u16) -> Vec<u8> {
         let mut data = real();
         data[2] = profile;
-        kone_tool::protocol::set_checksum(&mut data);
+        crate::protocol::set_checksum(&mut data);
         let mut tuning = Tuning::new(data).unwrap();
         tuning.set_dpi(0, dpi);
         tuning.bytes().to_vec()
     }
 
     /// Copying profile 1, with a macro on slot 9, to profile 2 is agreed to.
-    fn copying(dir: &std::path::Path) -> (App, std::sync::mpsc::Receiver<Command>) {
-        use kone_tool::library::{Backups, OnMouse};
-        use kone_tool::timers::{MacroFile, Timer};
+    fn copying(dir: &std::path::Path) -> (Session, std::sync::mpsc::Receiver<Command>) {
+        use crate::library::{Backups, OnMouse};
+        use crate::timers::{MacroFile, Timer};
         let _ = std::fs::remove_dir_all(dir);
         let timer = Timer {
             key: "1".into(),
@@ -1354,8 +1031,8 @@ mod tests {
             let data = file.build().unwrap().encode(profile, 9).unwrap();
             held.set(&data).unwrap();
         }
-        let names = kone_tool::names::Names::open(dir.join("names.json")).unwrap();
-        let (mut app, _) = <App as cosmic::Application>::init(Core::default(), ());
+        let names = crate::names::Names::open(dir.join("names.json")).unwrap();
+        let mut app = Session::open();
         let backups = Backups::new(dir.join("backups"));
         app.macros = macros::Page::new(None, Some(held), Some(backups), String::new());
         app.profile = profile::Page::new(names, String::new());
@@ -1412,7 +1089,7 @@ mod tests {
             panic!("{sent:?}")
         };
         assert_eq!((&data[3..5], *button), (&[1, 9][..], actions::MACRO_HOLD));
-        let known = |app: &App| app.macros.held().unwrap().get(1, 9).is_some();
+        let known = |app: &Session| app.macros.held().unwrap().get(1, 9).is_some();
         assert!(!known(&app), "it may hold anything while it is written");
         assert_eq!(std::fs::read_dir(dir.join("backups")).unwrap().count(), 1);
         parts.push(app.work().unwrap().progress.unwrap());
@@ -1450,7 +1127,7 @@ mod tests {
 
     /// Answers like a mouse that holds `held`, until nothing is asked for.
     fn answer(
-        app: &mut App,
+        app: &mut Session,
         receiver: &std::sync::mpsc::Receiver<Command>,
         held: &mut BTreeMap<Key, Vec<u8>>,
     ) -> usize {
@@ -1570,14 +1247,14 @@ mod tests {
     #[test]
     fn follows_the_dpi_buttons() {
         let mut app = app();
-        let stage = |app: &App| app.tuning().unwrap().unwrap().stage();
+        let stage = |app: &Session| app.tuning().unwrap().unwrap().stage();
         app.mouse(Update::DpiStage(3));
         assert_eq!((stage(&app), app.changed()), (3, vec![]));
         // Reading again returns the stored stage, which is older.
         app.mouse(Update::Data(Block::Settings, 4, real()));
         assert_eq!((stage(&app), app.changed()), (3, vec![]));
         // A stage chosen here but not applied yet stays chosen.
-        let _ = app.tune(M::Set(Change::Stage(0)));
+        app.tune(M::Set(Change::Stage(0)));
         app.mouse(Update::DpiStage(4));
         assert_eq!((stage(&app), app.changed().len()), (0, 1));
     }
@@ -1585,10 +1262,9 @@ mod tests {
     #[test]
     fn colours_one_light_or_all() {
         let mut app = app();
-        let input = |s: &str| M::Picker(ColorPickerUpdate::Input(s.into()));
-        let _ = app.tune(input("#010203"));
-        let _ = app.tune(M::PickLight(Some(2)));
-        let _ = app.tune(input("#ff0000"));
+        app.tune(M::Slide(Change::Light(None, [1, 2, 3])));
+        app.tune(M::Released);
+        app.tune(M::Slide(Change::Light(Some(2), [255, 0, 0])));
         let s = app.tuning().unwrap().unwrap();
         assert_eq!((s.light(1), s.light(2)), ([1, 2, 3], [255, 0, 0]));
         assert_eq!(app.history.len(), 2);

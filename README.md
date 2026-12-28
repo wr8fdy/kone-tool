@@ -56,7 +56,7 @@ active window changes, so the mouse's profile button works until then.
 
 To run it at login:
 
-    cargo install --locked --path .
+    cargo install --locked --path cli
     cp systemd/kone-tool.service ~/.config/systemd/user/
     systemctl --user enable --now kone-tool
 
@@ -64,15 +64,15 @@ Backups contain your macros, which are keystrokes. Don't publish them.
 
 ## Panel applet and settings window
 
-`applet/` is a COSMIC panel applet. It shows the active profile, and clicking it
-switches profiles and shows the battery level. `settings/` is a window that shows
+`cosmic/applet/` is a COSMIC panel applet. It shows the active profile, and clicking it
+switches profiles and shows the battery level. `cosmic/settings/` is a window that shows
 what every button does and changes it, builds and writes macros, and sets the
 sensor and the lights. Building them needs `libxkbcommon-devel` (Fedora's name) and downloads several hundred
 packages:
 
-    cargo install --locked --path applet
-    cargo install --locked --path settings
-    cp applet/data/*.desktop settings/data/*.desktop ~/.local/share/applications/
+    cargo install --locked --path cosmic/applet
+    cargo install --locked --path cosmic/settings
+    cp cosmic/*/data/*.desktop ~/.local/share/applications/
 
 Then add "Mouse Profile" in Settings > Desktop > Panel > Configure panel applets.
 
@@ -121,6 +121,32 @@ A macro can be recorded, edited step by step, or written as text:
 
 Later ideas are in [docs/IDEAS.md](docs/IDEAS.md).
 
+## Building another interface
+
+| Folder | What it is |
+| --- | --- |
+| `lib/` | `kone`, a library without any GUI toolkit: the mouse, and all a window or a panel icon does except drawing |
+| `cli/` | `kone-tool` |
+| `cosmic/` | The applet and the settings window for COSMIC: layout and input only |
+
+A GTK or Qt version needs only `lib/`:
+
+- `kone::app::Session` is the settings window without its looks. Pass it a
+  `Message` for each click and for each update from the mouse, then draw what it
+  holds. It does undo, unsaved changes, backups, the macro editors, progress and
+  the questions to ask first.
+- `kone::app::panel::Panel` is the same for a panel icon.
+- `kone::link::start` talks to the mouse on its own threads and calls you back.
+- `kone::app::drawing` and `kone::app::chart` make the mouse and the macro
+  timeline as SVG.
+
+`lib/examples/window.rs` does it in the terminal and only reads from the mouse:
+
+    cargo run -p kone --example window
+
+The interface can still change; there are no releases yet. The library is
+GPL-3.0, so programs that use it and are distributed must be too.
+
 ## Protocol
 
 - https://github.com/Keksuccino/Kone-XP-Air-Manager-MacOS (public domain; macro
@@ -140,14 +166,14 @@ Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
   use mode `0x0702` (start and stop). `0x0701` (while held) and `0x0700` (once,
   with loop bytes `00 00 01 00`) work too.
 - Pauses run in ticks of 1/512 s, not in the milliseconds Swarm assumes. See
-  `Pause` in `src/decode.rs`. Swarm's 150 ms pauses really last 119 ms.
+  `Pause` in `lib/src/decode.rs`. Swarm's 150 ms pauses really last 119 ms.
 - The settings record (`0x46`) ends with one more colour, at bytes 73 to 75. The
   mouse seems to show it for a moment when it switches to the profile.
 - The settings record (`0x46`) holds the five DPI values twice, at bytes 7 and
   17, probably one set for each direction. The first project above describes the
   second set as unused. The window always writes both.
 - The record has seven lights. The first and the last don't light up anything;
-  `LIGHTS` in `src/settings.rs` says where the others are.
+  `LIGHTS` in `lib/src/settings.rs` says where the others are.
 - The DPI buttons change the stage in use, which the mouse announces, but
   apparently not the stage in the settings record.
 - After a write the new macro can be read back only once it has been started.

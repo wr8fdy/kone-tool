@@ -1,6 +1,8 @@
 //! Shared by the command-line tool, the panel applet and the settings window.
 
 pub mod actions;
+pub mod app;
+#[cfg(feature = "auto")]
 pub mod auto;
 pub mod backup;
 pub mod copy;
@@ -15,4 +17,5 @@ pub mod script;
 pub mod settings;
 pub mod timers;
 pub mod whole;
+#[cfg(feature = "auto")]
 pub mod windows;

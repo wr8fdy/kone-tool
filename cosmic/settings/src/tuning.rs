@@ -6,62 +6,24 @@ use cosmic::widget::color_picker::{ColorPickerModel, ColorPickerUpdate};
 use cosmic::widget::{self, text};
 use cosmic::{Apply, Element, Task, theme};
 
-use kone_tool::settings::{
+use kone::settings::{
     DPI_MAX, DPI_MIN, DPI_STEP, EFFECTS, IDLE_EFFECTS, LIGHTS, MAX_IDLE_MINUTES, MAX_SPEED, RATES,
     STAGES, STAY_ON, Settings,
 };
 
 use crate::choice;
+use kone::app::tuning::{Change, Message as Tune, dpi_at, position};
 
 const LABEL: f32 = 130.0;
 
-/// One change to the settings of a profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    Dpi(usize, u16),
-    Stage(usize),
-    Enable(usize, bool),
-    AngleSnapping(bool),
-    Rate(usize),
-    Effect(u8),
-    Brightness(u8),
-    Speed(u8),
-    IdleEffect(u8),
-    IdleMinutes(u8),
-    /// All lights without a number.
-    Light(Option<usize>, [u8; 3]),
-}
-
-impl Change {
-    pub fn apply(self, s: &mut Settings) {
-        match self {
-            Self::Dpi(stage, dpi) => s.set_dpi(stage, dpi),
-            Self::Stage(stage) => s.select_stage(stage),
-            Self::Enable(stage, on) => s.enable(stage, on),
-            Self::AngleSnapping(on) => s.set_angle_snapping(on),
-            Self::Rate(rate) => s.set_rate(rate),
-            Self::Effect(effect) => s.set_effect(effect),
-            Self::Brightness(brightness) => s.set_brightness(brightness),
-            Self::Speed(speed) => s.set_speed(speed),
-            Self::IdleEffect(effect) => s.set_idle_effect(effect),
-            Self::IdleMinutes(minutes) => s.set_idle_minutes(minutes),
-            Self::Light(Some(light), rgb) => s.set_light(light, rgb),
-            Self::Light(None, rgb) => LIGHTS.iter().for_each(|&(i, _)| s.set_light(i, rgb)),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum Message {
-    Set(Change),
-    /// Part of a longer movement, which ends with `Released`.
-    Slide(Change),
-    Released,
-    /// 0 for 1 mm, 1 for 2 mm.
-    LiftOff(u8),
+    Do(Tune),
     PickLight(Option<usize>),
     Picker(ColorPickerUpdate),
 }
+
+use Message::Do;
 
 /// The colour picker, and which light it changes.
 pub struct Picker {
@@ -125,17 +87,6 @@ fn parse_hex(s: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-/// Where a DPI value is on its slider, 0 to 1. Every doubling takes the same
-/// distance, because most people use the low end of the range.
-fn position(dpi: u16) -> f32 {
-    (f32::from(dpi) / f32::from(DPI_MIN)).ln() / (f32::from(DPI_MAX) / f32::from(DPI_MIN)).ln()
-}
-
-fn dpi_at(position: f32) -> u16 {
-    let range = f32::from(DPI_MAX) / f32::from(DPI_MIN);
-    (f32::from(DPI_MIN) * range.powf(position)).round() as u16
-}
-
 /// `lift_off` is missing until it has been read.
 pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
     let mut stages = widget::column::with_capacity(STAGES).spacing(8);
@@ -143,23 +94,24 @@ pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
     for i in 0..STAGES {
         let (dpi, on) = (s.dpi(i), s.enabled(i));
         let step = |name, to| {
-            let message = (to != dpi).then_some(Message::Set(Change::Dpi(i, to)));
+            let message = (to != dpi).then_some(Do(Tune::Set(Change::Dpi(i, to))));
             widget::button::standard(name).on_press_maybe(message)
         };
-        let toggle = (on_count > 1 || !on).then_some(move |on| Message::Set(Change::Enable(i, on)));
+        let toggle =
+            (on_count > 1 || !on).then_some(move |on| Do(Tune::Set(Change::Enable(i, on))));
         stages = stages.push(
             widget::row::with_children(vec![
                 choice(
                     format!("Stage {}", i + 1),
                     i == s.stage(),
-                    Message::Set(Change::Stage(i)),
+                    Do(Tune::Set(Change::Stage(i))),
                 )
                 .into(),
                 widget::slider(0.0_f32..=1.0, position(dpi), move |p| {
-                    Message::Slide(Change::Dpi(i, dpi_at(p)))
+                    Do(Tune::Slide(Change::Dpi(i, dpi_at(p))))
                 })
                 .step(0.002_f32)
-                .on_release(Message::Released)
+                .on_release(Do(Tune::Released))
                 .into(),
                 step("\u{2212}", dpi.saturating_sub(DPI_STEP).max(DPI_MIN)).into(),
                 text::body(format!("{dpi} DPI"))
@@ -174,12 +126,12 @@ pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
         );
     }
     let rates = RATES.iter().enumerate().map(|(i, rate)| {
-        let message = Message::Set(Change::Rate(i));
+        let message = Do(Tune::Set(Change::Rate(i)));
         choice(format!("{rate} Hz"), i == s.rate(), message).into()
     });
     let mut heights: Vec<Element<_>> = [("1 mm", 0), ("2 mm", 1)]
         .into_iter()
-        .map(|(name, h)| choice(name, lift_off == Some(h), Message::LiftOff(h)).into())
+        .map(|(name, h)| choice(name, lift_off == Some(h), Do(Tune::LiftOff(h))).into())
         .collect();
     if lift_off == Some(2) {
         heights.push(
@@ -202,7 +154,7 @@ pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
             "Angle snapping",
             "Straightens your movements. Usually off for games.",
             widget::toggler(s.angle_snapping())
-                .on_toggle(|on| Message::Set(Change::AngleSnapping(on))),
+                .on_toggle(|on| Do(Tune::Set(Change::AngleSnapping(on)))),
         ),
         section(
             "Lift-off distance",
@@ -343,7 +295,7 @@ fn effects<'a>(
     for part in all.chunks(4) {
         let part = part
             .iter()
-            .map(|&(value, name)| choice(name, value == now, Message::Set(change(value))).into());
+            .map(|&(value, name)| choice(name, value == now, Do(Tune::Set(change(value)))).into());
         rows = rows.push(widget::row::with_children(part.collect::<Vec<_>>()).spacing(6));
     }
     rows.into()
@@ -358,8 +310,8 @@ fn slider<'a>(
 ) -> Element<'a, Message> {
     widget::row::with_children(vec![
         text::heading(name).width(Length::Fixed(LABEL)).into(),
-        widget::slider(range, value, move |v| Message::Slide(change(v)))
-            .on_release(Message::Released)
+        widget::slider(range, value, move |v| Do(Tune::Slide(change(v))))
+            .on_release(Do(Tune::Released))
             .into(),
         text::body(shown).width(Length::Fixed(60.0)).into(),
     ])
@@ -394,14 +346,6 @@ mod tests {
         assert_eq!(parse_hex("#0aFf10"), Some([0x0a, 0xff, 0x10]));
         for bad in ["0aff10", "#0aff1", "#+aff10", "#äff10", ""] {
             assert_eq!(parse_hex(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn slider_reaches_every_dpi_it_shows() {
-        assert_eq!((dpi_at(0.0), dpi_at(1.0)), (DPI_MIN, DPI_MAX));
-        for dpi in (DPI_MIN..=DPI_MAX).step_by(DPI_STEP.into()) {
-            assert!(dpi_at(position(dpi)).abs_diff(dpi) <= 2, "{dpi}");
         }
     }
 

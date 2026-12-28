@@ -7,13 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
-use kone_tool::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
-use kone_tool::decode::{self, Macro};
-use kone_tool::hid::{self, HidRaw};
-use kone_tool::library::{Backups, OnMouse};
-use kone_tool::protocol::{self, Direct, Mouse, PROFILES, SLOTS};
-use kone_tool::settings::Settings;
-use kone_tool::{actions, auto, timers, windows};
+use kone::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
+use kone::decode::{self, Macro};
+use kone::hid::{self, HidRaw};
+use kone::library::{Backups, OnMouse};
+use kone::protocol::{self, Direct, Mouse, PROFILES, SLOTS};
+use kone::settings::Settings;
+use kone::{actions, auto, timers, windows};
 
 /// Thumb T3. Every slot has returned the same data so far.
 const WATCH_SLOT: u8 = 9;
@@ -471,7 +471,7 @@ fn restore_settings(profile: u8, saved: Vec<u8>) -> Result<()> {
     backup::write_private(&file, &before)?;
     println!("Previous settings saved to {}", file.display());
     mouse.write_settings(profile, &new)?;
-    kone_tool::notice::settings_written(profile);
+    kone::notice::settings_written(profile);
     println!("Written, and verified by reading back.");
     Ok(())
 }

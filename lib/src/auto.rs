@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn unlisted_apps_get_the_default_if_there_is_one() {
-        let rules = Rules::parse(include_str!("../examples/apps.toml")).unwrap();
+        let rules = Rules::parse(include_str!("../../examples/apps.toml")).unwrap();
         assert_eq!(rules.profile_for(Some("steam_app_219990")), Some(2));
         assert_eq!(rules.profile_for(Some("STEAM_APP_219990")), Some(2));
         assert_eq!(rules.profile_for(Some("steam_app_2199")), Some(1));
