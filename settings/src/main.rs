@@ -64,6 +64,9 @@ struct App {
     /// A slider is being moved, which is undone as one step.
     sliding: bool,
     picker: tuning::Picker,
+    /// Stage chosen with the mouse's buttons, and its profile. The settings
+    /// read from the mouse still name the stored one.
+    live_stage: Option<(u8, u8)>,
     /// Input, 0 to 14, and whether the Easy-Shift layer is shown.
     input: u8,
     shifted: bool,
@@ -151,10 +154,21 @@ impl App {
                     self.status.clear();
                 }
                 if shown != Some(state.profile) {
+                    self.live_stage = None;
                     self.show_profile();
                 }
             }
+            Update::DpiStage(stage) => {
+                if let Some(state) = self.state {
+                    let key = (Block::Settings, state.profile);
+                    self.live_stage = Some((state.profile, stage));
+                    if let Some(saved) = self.saved.get(&key).cloned() {
+                        self.loaded(key, saved);
+                    }
+                }
+            }
             Update::Profile(profile) => {
+                self.live_stage = None;
                 if let Some(state) = &mut self.state {
                     state.profile = profile;
                     self.show_profile();
@@ -162,6 +176,9 @@ impl App {
             }
             Update::Data(block, profile, data) => self.loaded((block, profile), data),
             Update::Written(block, profile, data) => {
+                if block == Block::Settings {
+                    self.live_stage = None;
+                }
                 self.loaded((block, profile), data);
                 self.writing = self.writing.saturating_sub(1);
                 if self.writing == 0 && self.changed().is_empty() {
@@ -204,7 +221,15 @@ impl App {
         }
     }
 
-    fn loaded(&mut self, key: Key, data: Vec<u8>) {
+    fn loaded(&mut self, key: Key, mut data: Vec<u8>) {
+        if let Some((profile, stage)) = self.live_stage
+            && key == (Block::Settings, profile)
+            && let Ok(mut live) = Tuning::new(data.clone())
+            && live.enabled(stage.into())
+        {
+            live.select_stage(stage.into());
+            data = live.bytes().to_vec();
+        }
         // Unsaved edits are kept, on top of what the mouse holds now.
         let edited = match (self.saved.get(&key), self.edited.get(&key)) {
             (Some(old), Some(mine)) if old != mine => rebase(key.0, &data, old, mine),
@@ -354,6 +379,7 @@ impl cosmic::Application for App {
             history: Vec::new(),
             sliding: false,
             picker: tuning::Picker::new(None, [0; 3]),
+            live_stage: None,
             input: 9,
             shifted: false,
             group: Group::Mouse,
@@ -799,6 +825,21 @@ mod tests {
     }
 
     #[test]
+    fn follows_the_dpi_buttons() {
+        let mut app = app();
+        let stage = |app: &App| app.tuning().unwrap().unwrap().stage();
+        app.mouse(Update::DpiStage(3));
+        assert_eq!((stage(&app), app.changed()), (3, vec![]));
+        // Reading again returns the stored stage, which is older.
+        app.mouse(Update::Data(Block::Settings, 4, real()));
+        assert_eq!((stage(&app), app.changed()), (3, vec![]));
+        // A stage chosen here but not applied yet stays chosen.
+        let _ = app.tune(M::Set(Change::Stage(0)));
+        app.mouse(Update::DpiStage(4));
+        assert_eq!((stage(&app), app.changed().len()), (0, 1));
+    }
+
+    #[test]
     fn colours_one_light_or_all() {
         let mut app = app();
         let input = |s: &str| M::Picker(ColorPickerUpdate::Input(s.into()));
@@ -806,7 +847,7 @@ mod tests {
         let _ = app.tune(M::PickLight(Some(2)));
         let _ = app.tune(input("#ff0000"));
         let s = app.tuning().unwrap().unwrap();
-        assert_eq!((s.light(0), s.light(2)), ([1, 2, 3], [255, 0, 0]));
+        assert_eq!((s.light(1), s.light(2)), ([1, 2, 3], [255, 0, 0]));
         assert_eq!(app.history.len(), 2);
     }
 }

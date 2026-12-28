@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::protocol::{PROFILES, REPORT_LEN, Report, Transport};
+use crate::settings::STAGES;
 
 /// Kone XP Air connected by cable: ROCCAT and Turtle Beach branded IDs.
 const WIRED_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb2), (0x10f5, 0x5015)];
@@ -118,22 +119,32 @@ impl Events {
         Ok(Self(file))
     }
 
-    /// Index of the new profile, from 0, or `None` if nothing about the
-    /// profile came in time. Fails once the mouse is unplugged.
-    pub fn next_profile(&mut self, timeout: Duration) -> Result<Option<u8>> {
+    /// The next change, or `None` if none of the known ones came in time.
+    /// Fails once the mouse is unplugged.
+    pub fn next(&mut self, timeout: Duration) -> Result<Option<Event>> {
         if !wait_readable(&self.0, timeout)? {
             return Ok(None);
         }
         let mut report = [0; 64];
         let len = io::Read::read(&mut self.0, &mut report).context("reading events")?;
-        Ok(changed_profile(&report[..len]))
+        Ok(parse_event(&report[..len]))
     }
 }
 
-/// `[8, ?, type, profile from 1, ...]`, as documented by the macOS project.
-fn changed_profile(report: &[u8]) -> Option<u8> {
+/// Both are counted from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Profile(u8),
+    DpiStage(u8),
+}
+
+/// `[8, ?, type, number from 1, ...]`, as documented by the macOS project.
+fn parse_event(report: &[u8]) -> Option<Event> {
     match *report {
-        [0x08, _, 0x01 | 0x20, profile @ 1..=PROFILES, ..] => Some(profile - 1),
+        [0x08, _, 0x01 | 0x20, n @ 1..=PROFILES, ..] => Some(Event::Profile(n - 1)),
+        [0x08, _, 0x03 | 0xb0, n, ..] if (1..=STAGES).contains(&n.into()) => {
+            Some(Event::DpiStage(n - 1))
+        }
         _ => None,
     }
 }
@@ -263,15 +274,17 @@ mod tests {
     }
 
     #[test]
-    fn reads_profile_changes() {
-        assert_eq!(changed_profile(&[8, 0, 0x01, 1, 0]), Some(0));
-        assert_eq!(changed_profile(&[8, 0, 0x20, 5, 0]), Some(4));
-        assert_eq!(changed_profile(&[8, 0, 0x20, 6, 0]), None);
-        assert_eq!(changed_profile(&[8, 0, 0x20, 0, 0]), None);
-        // DPI stage, and a profile number on another report.
-        assert_eq!(changed_profile(&[8, 0, 0xb0, 2, 0]), None);
-        assert_eq!(changed_profile(&[3, 0, 0x20, 2, 0]), None);
-        assert_eq!(changed_profile(&[8]), None);
+    fn reads_profile_and_stage_changes() {
+        let event = |kind, n| parse_event(&[8, 0, kind, n, 0]);
+        assert_eq!(event(0x01, 1), Some(Event::Profile(0)));
+        assert_eq!(event(0x20, 5), Some(Event::Profile(4)));
+        assert_eq!(event(0xb0, 2), Some(Event::DpiStage(1)));
+        assert_eq!(event(0x03, 5), Some(Event::DpiStage(4)));
+        for (kind, n) in [(0x20, 6), (0x20, 0), (0xb0, 0), (0xb0, 6), (0xef, 1)] {
+            assert_eq!(event(kind, n), None);
+        }
+        assert_eq!(parse_event(&[3, 0, 0x20, 2, 0]), None);
+        assert_eq!(parse_event(&[8]), None);
     }
 
     #[test]

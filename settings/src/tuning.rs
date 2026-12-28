@@ -46,7 +46,7 @@ impl Change {
             Self::IdleEffect(effect) => s.set_idle_effect(effect),
             Self::IdleMinutes(minutes) => s.set_idle_minutes(minutes),
             Self::Light(Some(light), rgb) => s.set_light(light, rgb),
-            Self::Light(None, rgb) => (0..LIGHTS).for_each(|i| s.set_light(i, rgb)),
+            Self::Light(None, rgb) => LIGHTS.iter().for_each(|&(i, _)| s.set_light(i, rgb)),
         }
     }
 }
@@ -83,7 +83,7 @@ impl Picker {
 
     /// Shows the colour that the settings hold now.
     pub fn follow(&mut self, s: &Settings) {
-        let colour = s.light(self.light.unwrap_or(0));
+        let colour = s.light(self.light.unwrap_or(LIGHTS[0].0));
         // The picker's own hue is lost in greys, so it isn't reset for nothing.
         if colour != self.colour {
             *self = Self::new(self.light, colour);
@@ -266,15 +266,16 @@ pub fn lights<'a>(s: &Settings, picker: &'a Picker) -> Element<'a, Message> {
         )
         .width(Length::Fill),
     );
-    for pair in (0..LIGHTS).collect::<Vec<_>>().chunks(2) {
-        let pair = pair.iter().map(|&i| {
+    // The wheel has a row of its own, so that the others are where they are
+    // on the mouse.
+    let (wheel, body) = LIGHTS.split_at(1);
+    for pair in std::iter::once(wheel).chain(body.chunks(2)) {
+        let pair = pair.iter().map(|&(i, name)| {
             let on = picker.light == Some(i);
-            let content = widget::row::with_children(vec![
-                swatch(s.light(i)),
-                text::body(format!("Light {}", i + 1)).into(),
-            ])
-            .spacing(8)
-            .align_y(Alignment::Center);
+            let content =
+                widget::row::with_children(vec![swatch(s.light(i)), text::body(name).into()])
+                    .spacing(8)
+                    .align_y(Alignment::Center);
             widget::button::custom(content)
                 .class(crate::class(on))
                 .padding([6, 12])
@@ -292,6 +293,7 @@ pub fn lights<'a>(s: &Settings, picker: &'a Picker) -> Element<'a, Message> {
         .build("Recent colours", "Copy", "Copied");
     let right = widget::column::with_children(vec![
         text::title4("Colours").into(),
+        text::caption("Neighbouring lights blend where they meet.").into(),
         swatches.into(),
         Element::from(colour),
     ])

@@ -14,8 +14,15 @@ pub const DPI_STEP: u16 = 50;
 pub const RATES: [u16; 4] = [125, 250, 500, 1000];
 pub const MAX_SPEED: u8 = 8;
 pub const MAX_IDLE_MINUTES: u8 = 30;
-/// A seventh light is stored too, but it was unlit in every profile seen.
-pub const LIGHTS: usize = 6;
+/// Where each light is on the mouse, by its place in the record. The first and
+/// the last one stored don't light up anything.
+pub const LIGHTS: [(usize, &str); 5] = [
+    (1, "Wheel"),
+    (2, "Top left"),
+    (3, "Top right"),
+    (4, "Bottom left"),
+    (5, "Bottom right"),
+];
 
 /// What the lights do, by stored value.
 pub const EFFECTS: [(u8, &str); 8] = [

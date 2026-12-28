@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use crate::actions::{Record, has_left_click};
 use crate::backup;
 use crate::decode::{Macro, record};
-use crate::hid::{self, Events, HidRaw};
+use crate::hid::{self, Event, Events, HidRaw};
 use crate::protocol::{Direct, Mouse, with_button};
 use crate::settings;
 
@@ -59,6 +59,9 @@ pub enum Update {
     State(State),
     /// The mouse switched by itself.
     Profile(u8),
+    /// The DPI stage was changed with the mouse's own buttons. Its stored
+    /// settings don't show that.
+    DpiStage(u8),
     /// What the mouse holds.
     Data(Block, u8, Vec<u8>),
     /// What it holds after `Command::Write`.
@@ -94,10 +97,13 @@ fn listen(send: &impl Fn(Update) -> bool, commands: &Sender<Command>) {
             if commands.send(Command::Refresh).is_err() {
                 return;
             }
-            while let Ok(profile) = events.next_profile(REFRESH) {
-                if let Some(profile) = profile
-                    && !send(Update::Profile(profile))
-                {
+            while let Ok(event) = events.next(REFRESH) {
+                let update = match event {
+                    Some(Event::Profile(profile)) => Update::Profile(profile),
+                    Some(Event::DpiStage(stage)) => Update::DpiStage(stage),
+                    None => continue,
+                };
+                if !send(update) {
                     return;
                 }
             }

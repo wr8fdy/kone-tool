@@ -118,6 +118,8 @@ Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
 - The settings record (`0x46`) holds the five DPI values twice, at bytes 7 and
   17, probably one set for each direction. The first project above describes the
   second set as unused. The window always writes both.
-- The record has seven lights, and the seventh was unlit in all profiles. Which
-  number is where on the mouse is not known yet. See `src/settings.rs`.
+- The record has seven lights. The first and the last don't light up anything;
+  `LIGHTS` in `src/settings.rs` says where the others are.
+- The DPI buttons change the stage in use, which the mouse announces, but
+  apparently not the stage in the settings record.
 - After a write the new macro can be read back only once it has been started.
