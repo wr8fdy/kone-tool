@@ -207,12 +207,23 @@ impl<T: Transport> Mouse<T> {
     /// Seen on a real 1e7d:2cb2 over the cable: every slot returns the same
     /// data, so this may be one shared buffer and not the slot asked for.
     pub fn macro_slot(&mut self, profile: u8, slot: u8) -> Result<Vec<u8>> {
+        self.macro_slot_with(profile, slot, |_| {})
+    }
+
+    /// Like `macro_slot`, and reports the part that is done, up to 1.
+    pub fn macro_slot_with(
+        &mut self,
+        profile: u8,
+        slot: u8,
+        mut progress: impl FnMut(f32),
+    ) -> Result<Vec<u8>> {
         let mut data = Vec::with_capacity(MACRO_LEN);
         for chunk in 0u8.. {
             if data.len() >= MACRO_LEN {
                 break;
             }
             data.extend(self.macro_chunk(chunk, profile, slot)?);
+            progress((data.len() as f32 / MACRO_LEN as f32).min(1.0));
         }
         data.truncate(MACRO_LEN);
         Ok(data)
@@ -331,6 +342,11 @@ impl<T: Transport> Mouse<T> {
     /// started, so the caller has to compare it then. What was in the slot
     /// can't be read or restored.
     pub fn write_macro(&mut self, data: &[u8]) -> Result<()> {
+        self.write_macro_with(data, |_| {})
+    }
+
+    /// Like `write_macro`, and reports the part that is done, up to 1.
+    pub fn write_macro_with(&mut self, data: &[u8], mut progress: impl FnMut(f32)) -> Result<()> {
         ensure!(
             data.len() == MACRO_LEN
                 && data[..3] == [0x08, 0x13, 0x04]
@@ -345,6 +361,8 @@ impl<T: Transport> Mouse<T> {
             self.write_step(CMD_MACRO, &[i, profile, slot])?;
             self.write_step(CMD_MACRO, chunk)
                 .with_context(|| format!("writing chunk {i}"))?;
+            let done = usize::from(i) * PAYLOAD_LEN + chunk.len();
+            progress(done as f32 / MACRO_LEN as f32);
         }
         Ok(())
     }
@@ -698,8 +716,13 @@ pub mod tests {
         data[..5].copy_from_slice(&[0x08, 0x13, 0x04, 4, 25]);
         set_checksum(&mut data);
         let mut m = Mouse::connect(Fake::default()).unwrap();
-        m.write_macro(&data).unwrap();
-        assert_eq!(m.macro_slot(4, 25).unwrap(), data);
+        let mut parts = Vec::new();
+        m.write_macro_with(&data, |p| parts.push(p)).unwrap();
+        assert_eq!((parts.len(), parts.last()), (42, Some(&1.0)));
+        parts.clear();
+        assert_eq!(m.macro_slot_with(4, 25, |p| parts.push(p)).unwrap(), data);
+        assert_eq!((parts.len(), parts.last()), (42, Some(&1.0)));
+        assert!(parts.is_sorted());
         let mut m = Mouse::connect(Fake {
             corrupt: 1,
             ..Default::default()

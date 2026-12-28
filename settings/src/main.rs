@@ -42,6 +42,13 @@ enum Page {
 type Key = (Block, u8);
 const LIFT_OFF: Key = (Block::LiftOff, 0);
 
+/// Something that the mouse is busy with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Work {
+    label: &'static str,
+    progress: Option<f32>,
+}
+
 /// A step that can be undone.
 struct Edit {
     page: Page,
@@ -53,8 +60,8 @@ struct App {
     core: Core,
     page: Page,
     macros: macros::Page,
-    /// A macro is being written or checked.
-    macro_busy: bool,
+    /// What is being done with a macro, and how much of it is done.
+    macro_work: Option<Work>,
     commands: Option<Sender<Command>>,
     /// `None` while no mouse is connected.
     state: Option<State>,
@@ -187,28 +194,33 @@ impl App {
                     self.status = "Saved and checked. The previous values are backed up.".into();
                 }
             }
+            Update::Progress(part) => {
+                if let Some(work) = &mut self.macro_work {
+                    work.progress = Some(part);
+                }
+            }
             Update::MacroWritten => {
-                self.macro_busy = false;
+                self.macro_work = None;
                 self.macros.written();
             }
             Update::MacroRead(data) => {
-                self.macro_busy = false;
+                self.macro_work = None;
                 self.macros.read(&data);
             }
             Update::MacroChecked(same) => {
-                self.macro_busy = false;
+                self.macro_work = None;
                 self.macros.checked(same);
             }
             Update::Failed(error) => {
                 let error = format!("Failed: {error}");
-                if std::mem::take(&mut self.macro_busy) {
+                if self.macro_work.take().is_some() {
                     self.macros.status.clone_from(&error);
                 }
                 self.writing = 0;
                 self.status = error;
             }
             Update::Unplugged => {
-                if std::mem::take(&mut self.macro_busy) {
+                if self.macro_work.take().is_some() {
                     self.macros.status = "Failed: the mouse was unplugged.".into();
                 }
                 self.writing = 0;
@@ -372,7 +384,7 @@ impl cosmic::Application for App {
             core,
             page: Page::Buttons,
             macros: macros::Page::open(),
-            macro_busy: false,
+            macro_work: None,
             commands: None,
             state: None,
             saved: BTreeMap::new(),
@@ -431,6 +443,11 @@ impl cosmic::Application for App {
                 let request = self.macros.update(message, profile, table);
                 // Tab and Escape are for the macro while one is recorded.
                 self.core.set_keyboard_nav(!self.macros.recording());
+                let label = match &request {
+                    Some(macros::Request::Write { .. }) => "Writing the macro",
+                    Some(macros::Request::Read) => "Reading the macro",
+                    _ => "Checking the macro",
+                };
                 let command = match request {
                     Some(macros::Request::Write { data, button }) => {
                         Command::WriteMacro { data, button }
@@ -439,7 +456,10 @@ impl cosmic::Application for App {
                     Some(macros::Request::Check(data)) => Command::CheckMacro(data),
                     None => return Task::none(),
                 };
-                self.macro_busy = true;
+                self.macro_work = Some(Work {
+                    label,
+                    progress: None,
+                });
                 self.send(command);
             }
             Message::Profile(profile) => self.send(Command::Switch(profile)),
@@ -513,7 +533,7 @@ impl cosmic::Application for App {
                 let profile = self.state.map_or(0, |s| s.profile);
                 let table = self.saved.get(&(Block::Buttons, profile));
                 self.macros
-                    .view(profile, table.map(Vec::as_slice), self.busy())
+                    .view(profile, table.map(Vec::as_slice), self.work())
                     .map(Message::Macros)
             }
             Page::Sensor | Page::Lights => self.tuning_view(),
@@ -526,8 +546,11 @@ impl cosmic::Application for App {
 }
 
 impl App {
-    fn busy(&self) -> bool {
-        self.writing > 0 || self.macro_busy
+    fn work(&self) -> Option<Work> {
+        self.macro_work.or((self.writing > 0).then_some(Work {
+            label: "Saving to the mouse",
+            progress: None,
+        }))
     }
 
     fn buttons_view(&self) -> Element<'_, Message> {
@@ -684,22 +707,19 @@ impl App {
 
     fn save_bar(&self) -> Element<'_, Message> {
         let changed = self.changed();
-        let status = if self.macro_busy {
-            "Working on a macro...".into()
-        } else if self.writing > 0 {
-            "Saving to the mouse...".into()
-        } else if !self.status.is_empty() {
+        let status = if !self.status.is_empty() {
             self.status.clone()
         } else if changed.is_empty() {
             "Everything is saved on the mouse.".into()
         } else {
             format!("Not on the mouse yet: changes in {}.", places(&changed))
         };
-        let idle = !self.busy();
+        let work = self.work();
+        let idle = work.is_none();
         let undo = (idle && !self.history.is_empty()).then_some(Message::Undo);
         let apply = (idle && !changed.is_empty()).then_some(Message::Apply);
         widget::row::with_children(vec![
-            text::body(status).width(Length::Fill).into(),
+            state(work, status),
             widget::button::standard("Undo").on_press_maybe(undo).into(),
             widget::button::suggested("Apply to mouse")
                 .on_press_maybe(apply)
@@ -709,6 +729,30 @@ impl App {
         .align_y(Alignment::Center)
         .into()
     }
+}
+
+/// The status line, or what is going on with a bar that moves.
+fn state<'a, M: Clone + 'a>(work: Option<Work>, status: impl Into<String>) -> Element<'a, M> {
+    let Some(work) = work else {
+        return text::body(status.into()).width(Length::Fill).into();
+    };
+    // Once all parts are sent, the button is still to be set.
+    let part = work.progress.filter(|p| *p < 1.0);
+    let label = match part {
+        Some(part) => format!("{}, {:.0}%", work.label, part * 100.0),
+        None => format!("{}...", work.label),
+    };
+    let bar = part.map_or_else(widget::indeterminate_linear, widget::determinate_linear);
+    widget::row::with_children(vec![
+        text::body(label).width(Length::Fixed(190.0)).into(),
+        bar.width(Length::Fixed(220.0)).into(),
+        text::caption("Don't unplug the mouse.")
+            .width(Length::Fill)
+            .into(),
+    ])
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// Where the changes are, such as "profile 1, profile 3 and lift-off distance".
@@ -835,6 +879,23 @@ mod tests {
         app.mouse(Update::Data(Block::Settings, 4, now.bytes().to_vec()));
         let shown = app.tuning().unwrap().unwrap();
         assert_eq!((shown.stage(), RATES[shown.rate()]), (3, 125));
+    }
+
+    #[test]
+    fn shows_progress_until_the_macro_is_written() {
+        let mut app = app();
+        app.mouse(Update::Progress(0.5));
+        assert_eq!(app.work(), None, "nothing was asked for");
+        for end in [Update::MacroWritten, Update::Failed("x".into())] {
+            app.macro_work = Some(Work {
+                label: "Writing",
+                progress: None,
+            });
+            app.mouse(Update::Progress(0.5));
+            assert_eq!(app.work().unwrap().progress, Some(0.5));
+            app.mouse(end);
+            assert_eq!(app.work(), None);
+        }
     }
 
     #[test]

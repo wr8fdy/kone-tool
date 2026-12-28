@@ -11,7 +11,7 @@ use cosmic::widget::{self, svg, text, text_editor};
 use cosmic::{Element, theme};
 
 use crate::recorder::{self, Recorder};
-use crate::{accent, choice, class};
+use crate::{Work, accent, choice, class, state};
 use kone_tool::actions::{self, Record};
 use kone_tool::decode::{self, EVENTS_LEN, Macro, Playback, macro_trigger, record};
 use kone_tool::library::{self, Backups, Content, Library, OnMouse, Saved};
@@ -33,7 +33,6 @@ const SHORT_MS: f64 = 5000.0;
 /// Rows of the step editor that are shown at most.
 const MAX_ROWS: usize = 60;
 const MAX_BACKUPS: usize = 40;
-const BUSY: &str = "Working with the mouse. This takes up to 15 seconds; don't unplug it.";
 
 /// The parts of the page. They are apart because a macro on the mouse and its
 /// copy on the PC can differ.
@@ -961,7 +960,7 @@ impl Page {
         &'a self,
         profile: u8,
         table: Option<&[u8]>,
-        busy: bool,
+        work: Option<Work>,
     ) -> Element<'a, Message> {
         if let Some(recorder) = &self.recorder {
             return recording(recorder);
@@ -983,12 +982,12 @@ impl Page {
         let (page, bar) = match self.place {
             Place::Mouse => (
                 self.mouse_page(profile, table),
-                self.mouse_bar(table.is_some(), busy),
+                self.mouse_bar(table.is_some(), work),
             ),
             Place::Pc => {
                 let built = self.build();
                 let valid = built.is_ok();
-                (self.pc_page(built), self.bar(profile, table, busy, valid))
+                (self.pc_page(built), self.bar(profile, table, work, valid))
             }
             Place::Backups => (self.backups_page(), text::body(self.status.as_str()).into()),
         };
@@ -1089,18 +1088,16 @@ impl Page {
         page
     }
 
-    fn mouse_bar(&self, ready: bool, busy: bool) -> Element<'_, Message> {
-        let status = if busy {
-            BUSY
-        } else if self.status.is_empty() {
+    fn mouse_bar(&self, ready: bool, work: Option<Work>) -> Element<'_, Message> {
+        let status = if self.status.is_empty() {
             "The mouse can't list its macros, so this shows what was last written or saved from here."
         } else {
             &self.status
         };
         widget::row::with_children(vec![
-            text::body(status).width(Length::Fill).into(),
+            state(work, status),
             widget::button::standard("Save from mouse")
-                .on_press_maybe((ready && !busy).then_some(Message::Read))
+                .on_press_maybe((ready && work.is_none()).then_some(Message::Read))
                 .into(),
         ])
         .spacing(8)
@@ -1378,12 +1375,10 @@ impl Page {
         &'a self,
         profile: u8,
         table: Option<&[u8]>,
-        busy: bool,
+        work: Option<Work>,
         valid: bool,
     ) -> Element<'a, Message> {
-        let status = if busy {
-            BUSY
-        } else if self.unsaved() && self.status.is_empty() {
+        let status = if self.unsaved() && self.status.is_empty() {
             "This macro has changes that aren't saved."
         } else if self.status.is_empty() {
             "Changes stay on this PC until you press Write to mouse."
@@ -1402,10 +1397,10 @@ impl Page {
                 None => decode::slot_name(slot),
             })
             .collect();
-        let on = |yes: bool, message| (yes && !busy).then_some(message);
+        let on = |yes: bool, message| (yes && work.is_none()).then_some(message);
         let unsaved = self.unsaved();
         let first = widget::row::with_children(vec![
-            text::body(status).width(Length::Fill).into(),
+            state(work, status),
             widget::button::text("Delete")
                 .on_press_maybe(on(picked, Message::Delete))
                 .into(),

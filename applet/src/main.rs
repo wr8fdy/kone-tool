@@ -64,6 +64,7 @@ impl Applet {
             Update::DpiStage(_)
             | Update::Data(..)
             | Update::Written(..)
+            | Update::Progress(_)
             | Update::MacroWritten
             | Update::MacroChecked(_)
             | Update::MacroRead(_) => {}

@@ -125,7 +125,7 @@ Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
 - Bytes 3 and 4 of a loaded record are its real profile and slot.
 - All captured looping macros have loop bytes `01 00 00 00`, and their buttons
   use mode `0x0702` (start and stop). `0x0701` (while held) and `0x0700` (once,
-  with loop bytes `00 00 01 00`) come from the first project above.
+  with loop bytes `00 00 01 00`) work too.
 - Pauses run in ticks of 1/512 s, not in the milliseconds Swarm assumes. See
   `Pause` in `src/decode.rs`. Swarm's 150 ms pauses really last 119 ms.
 - The settings record (`0x46`) holds the five DPI values twice, at bytes 7 and

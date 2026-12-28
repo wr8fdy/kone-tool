@@ -66,6 +66,8 @@ pub enum Update {
     Data(Block, u8, Vec<u8>),
     /// What it holds after `Command::Write`.
     Written(Block, u8, Vec<u8>),
+    /// How much of a macro is written or read, up to 1.
+    Progress(f32),
     MacroWritten,
     MacroChecked(bool),
     MacroRead(Vec<u8>),
@@ -136,6 +138,9 @@ fn work(send: &impl Fn(Update) -> bool, commands: &Receiver<Command>) {
 /// Opens the mouse only for this one command, so other programs can use it.
 fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
     let mut mouse = Mouse::connect(HidRaw::open(&hid::find()?)?)?;
+    let progress = |part| {
+        send(Update::Progress(part));
+    };
     match command {
         Command::Refresh => {}
         Command::Switch(profile) => {
@@ -200,7 +205,7 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
                 "that button is the only left click of profile {}",
                 profile + 1
             );
-            mouse.write_macro(&data)?;
+            mouse.write_macro_with(&data, progress)?;
             if record(&old, slot) != button {
                 save_backup("buttons", profile, &old)?;
                 mouse
@@ -212,7 +217,7 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
         }
         Command::ReadMacro => {
             // The place asked for makes no difference, and the record names its own.
-            let data = mouse.macro_slot(0, 0)?;
+            let data = mouse.macro_slot_with(0, 0, progress)?;
             ensure!(
                 mouse.macro_matches(0, 0, &data)?,
                 "another macro was started meanwhile; try again"
@@ -226,7 +231,7 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
         }
         Command::CheckMacro(data) => {
             ensure!(data.len() > 4, "not a macro");
-            let held = mouse.macro_slot(data[3], data[4])?;
+            let held = mouse.macro_slot_with(data[3], data[4], progress)?;
             return Ok(Update::MacroChecked(held == data));
         }
     }
