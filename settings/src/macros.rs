@@ -24,7 +24,9 @@ use kone_tool::timers::{MacroFile, Play, Random, Step, Timer, timers_from_text};
 const TARGETS: [u8; 18] = [
     9, 10, 5, 6, 7, 8, 11, 12, 2, 24, 25, 20, 21, 22, 23, 26, 27, 17,
 ];
-const CHART_WIDTH: f32 = 900.0;
+const CHART_WIDTH: f32 = 700.0;
+/// The list of macros or buttons on the left.
+const LIST_WIDTH: f32 = 180.0;
 const ROW_HEIGHT: f32 = 36.0;
 /// All rows together, so that the editor below stays in view.
 const CHART_HEIGHT: f32 = 150.0;
@@ -979,46 +981,82 @@ impl Page {
         let head = widget::row::with_children(head)
             .spacing(8)
             .align_y(Alignment::Center);
-        let (page, bar) = match self.place {
-            Place::Mouse => (
-                self.mouse_page(profile, table),
-                self.mouse_bar(table.is_some(), work),
-            ),
+        let (list, page, bar) = match self.place {
+            Place::Mouse => {
+                let (list, page) = self.mouse_page(profile, table);
+                (list, page, self.mouse_bar(table.is_some(), work))
+            }
             Place::Pc => {
                 let built = self.build();
                 let valid = built.is_ok();
-                (self.pc_page(built), self.bar(profile, table, work, valid))
+                (
+                    self.pc_list(),
+                    self.pc_page(built),
+                    self.bar(profile, table, work, valid),
+                )
             }
-            Place::Backups => (self.backups_page(), text::body(self.status.as_str()).into()),
+            Place::Backups => (
+                vec![],
+                self.backups_page(),
+                text::body(self.status.as_str()).into(),
+            ),
         };
         let page = widget::column::with_children(page)
             .spacing(12)
             // Keeps the scrollbar off the content.
             .padding([0, 14, 0, 0]);
+        let mut body: Vec<Element<_>> = vec![];
+        if !list.is_empty() {
+            let list = widget::column::with_children(list)
+                .spacing(6)
+                .padding([0, 12, 0, 0]);
+            body.push(
+                widget::scrollable(list)
+                    .width(Length::Fixed(LIST_WIDTH))
+                    .height(Length::Fill)
+                    .into(),
+            );
+            body.push(widget::divider::vertical::default().into());
+        }
+        body.push(
+            widget::scrollable(page)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        );
         widget::column::with_children(vec![
             head.into(),
-            widget::scrollable(page).height(Length::Fill).into(),
+            widget::row::with_children(body)
+                .spacing(12)
+                .height(Length::Fill)
+                .into(),
+            widget::divider::horizontal::default().into(),
             bar,
         ])
         .spacing(12)
         .into()
     }
 
-    fn mouse_page<'a>(&'a self, profile: u8, table: Option<&[u8]>) -> Vec<Element<'a, Message>> {
+    /// The buttons that run a macro, and the macro of the chosen one.
+    fn mouse_page<'a>(
+        &'a self,
+        profile: u8,
+        table: Option<&[u8]>,
+    ) -> (Vec<Element<'a, Message>>, Vec<Element<'a, Message>>) {
         let Some(table) = table else {
-            return vec![text::body("Reading the mouse...").into()];
+            return (vec![], vec![text::body("Reading the mouse...").into()]);
         };
         let slots: Vec<u8> = (0..SLOTS)
             .filter(|&s| macro_trigger(table, s).is_some())
             .collect();
         if slots.is_empty() {
-            return vec![
+            return (vec![], vec![
                 text::body(format!(
                     "No button in profile {} runs a macro. Choose one under On this PC and write it to a button.",
                     profile + 1
                 ))
                 .into(),
-            ];
+            ]);
         }
         let buttons = slots.iter().map(|&slot| {
             let name = self.on_mouse.as_ref().and_then(|m| m.name(profile, slot));
@@ -1029,21 +1067,15 @@ impl Page {
             widget::button::custom(label)
                 .class(class(slot == self.live))
                 .padding([6, 12])
+                .width(Length::Fill)
                 .on_press(Message::Live(slot))
                 .into()
         });
-        let mut page = vec![
-            text::body(format!(
-                "Buttons of profile {} that run a macro. Choose another profile at the top.",
-                profile + 1
-            ))
-            .into(),
-            widget::flex_row(buttons.collect::<Vec<_>>())
-                .spacing(8)
-                .into(),
-        ];
+        let mut list = vec![text::caption(format!("Profile {}", profile + 1)).into()];
+        list.extend(buttons);
+        let mut page = vec![];
         let Some(trigger) = macro_trigger(table, self.live) else {
-            return page;
+            return (list, page);
         };
         let known = self.live(profile);
         let decoded = known.and_then(|data| Some((data, Macro::decode(data).ok()?)));
@@ -1052,7 +1084,7 @@ impl Page {
                 text::body("This PC hasn't seen this macro yet. Start it with its button, then press Save from mouse.")
                     .into(),
             );
-            return page;
+            return (list, page);
         };
         let play = match trigger {
             "while held" => Play::Hold,
@@ -1085,7 +1117,7 @@ impl Page {
                 .into(),
         );
         page.push(self.timeline(&m, play));
-        page
+        (list, page)
     }
 
     fn mouse_bar(&self, ready: bool, work: Option<Work>) -> Element<'_, Message> {
@@ -1115,6 +1147,7 @@ impl Page {
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.map_or(0, |d| d.as_millis() as u64);
+        let mut rows: Vec<Element<_>> = vec![];
         for (i, saved) in self.saved.iter().enumerate() {
             let entries = self.library.iter().flat_map(|l| &l.entries);
             let origin = if let Some(slot) = library::slot_of(&saved.id) {
@@ -1125,7 +1158,10 @@ impl Page {
                 "deleted".into()
             };
             let ago = ago(now.saturating_sub(saved.unix_ms) / 1000);
-            page.push(
+            if i > 0 {
+                rows.push(widget::divider::horizontal::light().into());
+            }
+            rows.push(
                 widget::row::with_children(vec![
                     text::body(saved.content.name())
                         .width(Length::Fixed(220.0))
@@ -1141,10 +1177,19 @@ impl Page {
                 .into(),
             );
         }
+        if !rows.is_empty() {
+            page.push(
+                widget::container(widget::column::with_children(rows).spacing(8))
+                    .class(theme::Container::Card)
+                    .padding(12)
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
         page
     }
 
-    fn pc_page(&self, built: Result<Macro>) -> Vec<Element<'_, Message>> {
+    fn pc_list(&self) -> Vec<Element<'_, Message>> {
         let mut names = vec![];
         if let Some(library) = &self.library {
             for (i, e) in library.entries.iter().enumerate() {
@@ -1159,7 +1204,11 @@ impl Page {
                 {
                     name = format!("{name} (profile {}, {})", p + 1, decode::slot_name(slot));
                 }
-                names.push(choice(name, i == self.picked, Message::Pick(i)).into());
+                names.push(
+                    choice(name, i == self.picked, Message::Pick(i))
+                        .width(Length::Fill)
+                        .into(),
+                );
             }
             names.push(
                 widget::button::text("+ New macro")
@@ -1167,7 +1216,11 @@ impl Page {
                     .into(),
             );
         }
-        let mut page = vec![widget::flex_row(names).spacing(8).into()];
+        names
+    }
+
+    fn pc_page(&self, built: Result<Macro>) -> Vec<Element<'_, Message>> {
+        let mut page = vec![];
         if self.content().is_none() {
             if self.library.is_some() {
                 page.push(text::body("No macros on this PC yet. Add a new one.").into());
@@ -1188,7 +1241,7 @@ impl Page {
             page.push(timeline);
             return page;
         };
-        page.push(head(&draft, self.mode));
+        page.push(head(&draft));
         let body = match self.mode {
             Mode::Record => self.record_page(),
             Mode::Edit => {
@@ -1211,6 +1264,13 @@ impl Page {
             }
             Mode::Text => self.text_page(),
         };
+        let modes = [
+            ("Record", Mode::Record),
+            ("Edit", Mode::Edit),
+            ("Text", Mode::Text),
+        ];
+        let modes = modes.map(|(name, m)| choice(name, m == self.mode, Message::Mode(m)).into());
+        let body = group("Keys", "", modes, body);
         // The list of steps can be long; the others have a fixed height.
         page.extend(match self.mode {
             Mode::Edit => [timeline, body],
@@ -1221,7 +1281,7 @@ impl Page {
 
     fn record_page(&self) -> Element<'_, Message> {
         widget::column::with_children(vec![
-            text::body("Press Start, then type the macro as you would play it. The pauses are recorded too, and the new steps replace the ones above.")
+            text::body("Press Start, then type the macro as you would play it. The pauses are recorded too, and the new steps replace the current ones.")
                 .into(),
             widget::button::suggested("Start recording")
                 .on_press(Message::Record)
@@ -1304,16 +1364,7 @@ impl Page {
             (Play::Once, Playback::Repeat(1)) => format!("Runs once, {length}"),
             _ => format!("Takes {}, {}", time(chart.length), m.playback),
         };
-        let mut rows = vec![
-            widget::row::with_children(vec![
-                text::heading(loops).width(Length::Fill).into(),
-                choice("First second", !whole, Message::Whole(false)).into(),
-                choice("Whole macro", whole, Message::Whole(true)).into(),
-            ])
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
-        ];
+        let mut rows = vec![];
         let height = (CHART_HEIGHT / chart.keys.len() as f32).clamp(15.0, ROW_HEIGHT);
         let accent = accent();
         for (i, (key, presses)) in chart.keys.iter().enumerate() {
@@ -1364,11 +1415,12 @@ impl Page {
             .align_y(Alignment::Center)
             .into(),
         );
-        widget::container(widget::column::with_children(rows).spacing(4))
-            .class(theme::Container::Card)
-            .padding(12)
-            .width(Length::Fill)
-            .into()
+        let zoom = [
+            choice("First second", !whole, Message::Whole(false)).into(),
+            choice("Whole macro", whole, Message::Whole(true)).into(),
+        ];
+        let rows = widget::column::with_children(rows).spacing(4).into();
+        group("Timeline", loops, zoom, rows)
     }
 
     fn bar<'a>(
@@ -1448,37 +1500,42 @@ fn input<'a>(hint: &'static str, value: &str, width: f32) -> widget::TextInput<'
     widget::text_input(hint, value.to_string()).width(Length::Fixed(width))
 }
 
+/// A titled box, with a note and buttons next to the title.
+fn group<'a>(
+    title: &'static str,
+    note: impl Into<String>,
+    buttons: impl IntoIterator<Item = Element<'a, Message>>,
+    content: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let mut top = vec![
+        text::heading(title).into(),
+        text::body(note.into()).width(Length::Fill).into(),
+    ];
+    top.extend(buttons);
+    let top = widget::row::with_children(top)
+        .spacing(8)
+        .align_y(Alignment::Center);
+    widget::container(widget::column::with_children(vec![top.into(), content]).spacing(10))
+        .class(theme::Container::Card)
+        .padding(12)
+        .width(Length::Fill)
+        .into()
+}
+
 /// What all ways of editing have in common.
-fn head<'a>(draft: &Draft, mode: Mode) -> Element<'a, Message> {
+fn head<'a>(draft: &Draft) -> Element<'a, Message> {
     let plays = [
         ("Click to start and stop", Play::Toggle),
         ("While held", Play::Hold),
         ("Once per press", Play::Once),
     ];
-    let plays = plays
-        .into_iter()
-        .map(|(name, p)| choice(name, p == draft.play, Message::Play(p)).into());
-    let modes = [
-        ("Record", Mode::Record),
-        ("Edit", Mode::Edit),
-        ("Text", Mode::Text),
-    ];
-    let modes = modes
-        .into_iter()
-        .map(|(name, m)| choice(name, m == mode, Message::Mode(m)).into());
-    let row = |all: Vec<Element<'a, Message>>| widget::row::with_children(all).spacing(6).into();
-    widget::column::with_children(vec![
-        field(
-            "Name",
-            input("Name", &draft.name, 300.0)
-                .on_input(Message::Name)
-                .into(),
-        ),
-        field("Runs", row(plays.collect())),
-        field("Change it by", row(modes.collect())),
-    ])
-    .spacing(8)
-    .into()
+    let plays = plays.map(|(name, p)| choice(name, p == draft.play, Message::Play(p)).into());
+    let name = input("Name", &draft.name, 300.0).on_input(Message::Name);
+    let fields = widget::column::with_children(vec![
+        field("Name", name.into()),
+        field("Runs", widget::row::with_children(plays).spacing(6).into()),
+    ]);
+    group("Macro", "", [], fields.spacing(8).into())
 }
 
 fn editor<'a>(draft: &Draft) -> Element<'a, Message> {
@@ -1491,7 +1548,7 @@ fn editor<'a>(draft: &Draft) -> Element<'a, Message> {
         .into_iter()
         .map(|(name, k)| choice(name, k == draft.kind, Message::Kind(k)).into());
     let mut list = vec![field(
-        "Keys",
+        "Pattern",
         widget::row::with_children(kinds.collect::<Vec<_>>())
             .spacing(6)
             .into(),
