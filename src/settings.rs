@@ -63,6 +63,9 @@ const IDLE_MINUTES: usize = 33;
 const IDLE_EFFECT: usize = 34;
 /// Number, strength, red, green and blue for each light.
 const LIGHT: usize = 36;
+/// Red, green and blue of one more colour. It seems to be what the mouse shows
+/// for a moment when it switches to the profile.
+const SWITCH_COLOUR: usize = 73;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings(Vec<u8>);
@@ -230,6 +233,10 @@ impl Settings {
         if self.brightness() == 0 || OWN_COLOURS.contains(&self.effect()) {
             return None;
         }
+        self.common_colour()
+    }
+
+    fn common_colour(&self) -> Option<[u8; 3]> {
         let lit: Vec<_> = LIGHTS
             .iter()
             .map(|&(light, _)| self.light(light))
@@ -241,10 +248,14 @@ impl Settings {
         shared.or(lit.first()).copied()
     }
 
+    /// Also keeps the colour for switching in line with the lights.
     pub fn set_light(&mut self, light: usize, rgb: [u8; 3]) {
         let at = LIGHT + 5 * light + 1;
         self.0[at] = 0xff;
         self.0[at + 1..at + 4].copy_from_slice(&rgb);
+        if let Some(common) = self.common_colour() {
+            self.0[SWITCH_COLOUR..SWITCH_COLOUR + 3].copy_from_slice(&common);
+        }
         set_checksum(&mut self.0);
     }
 }
@@ -380,6 +391,18 @@ pub mod tests {
         data[40] ^= 1;
         assert!(Settings::new(data).is_err());
         assert!(Settings::new(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn the_colour_for_switching_follows_the_lights() {
+        let mut s = Settings::new(real()).unwrap();
+        assert_eq!(s.bytes()[71..76], [1, 0x64, 0xf6, 0xff, 0x39]);
+        for (light, _) in LIGHTS {
+            s.set_light(light, [255; 3]);
+        }
+        assert_eq!(s.bytes()[71..76], [1, 0x64, 255, 255, 255]);
+        s.set_light(2, [9, 0, 0]);
+        assert_eq!(s.bytes()[73..76], [255; 3], "most are still white");
     }
 
     #[test]

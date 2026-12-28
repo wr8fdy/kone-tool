@@ -133,6 +133,8 @@ Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
   with loop bytes `00 00 01 00`) work too.
 - Pauses run in ticks of 1/512 s, not in the milliseconds Swarm assumes. See
   `Pause` in `src/decode.rs`. Swarm's 150 ms pauses really last 119 ms.
+- The settings record (`0x46`) ends with one more colour, at bytes 73 to 75. The
+  mouse seems to show it for a moment when it switches to the profile.
 - The settings record (`0x46`) holds the five DPI values twice, at bytes 7 and
   17, probably one set for each direction. The first project above describes the
   second set as unused. The window always writes both.

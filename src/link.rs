@@ -10,6 +10,7 @@ use crate::actions::{Record, has_left_click};
 use crate::backup;
 use crate::decode::{Macro, record};
 use crate::hid::{self, Event, Events, HidRaw};
+use crate::notice;
 use crate::protocol::{Direct, Mouse, with_button};
 use crate::settings;
 
@@ -174,6 +175,7 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
             let new = settings::merge(&now, &old, &new)?;
             save_backup("settings", profile, &now)?;
             mouse.write_settings(profile, &new)?;
+            notice::settings_written(profile);
             let data = new.bytes().to_vec();
             return Ok(Update::Written(Block::Settings, profile, data));
         }

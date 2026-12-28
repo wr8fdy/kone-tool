@@ -9,6 +9,7 @@ pub mod hid;
 pub mod library;
 pub mod link;
 pub mod names;
+pub mod notice;
 pub mod protocol;
 pub mod script;
 pub mod settings;

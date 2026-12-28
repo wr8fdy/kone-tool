@@ -471,6 +471,7 @@ fn restore_settings(profile: u8, saved: Vec<u8>) -> Result<()> {
     backup::write_private(&file, &before)?;
     println!("Previous settings saved to {}", file.display());
     mouse.write_settings(profile, &new)?;
+    kone_tool::notice::settings_written(profile);
     println!("Written, and verified by reading back.");
     Ok(())
 }
