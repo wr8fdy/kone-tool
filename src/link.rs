@@ -18,6 +18,10 @@ use crate::settings;
 /// another program, and not the battery level.
 const REFRESH: Duration = Duration::from_secs(60);
 const RECONNECT: Duration = Duration::from_secs(2);
+const RETRY: Duration = Duration::from_secs(2);
+/// Between two requests, so that another program gets its turn. The panel runs
+/// one applet for each screen, and all of them start at once.
+const TURN: Duration = Duration::from_millis(120);
 
 /// What is read and written as one piece.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -119,13 +123,16 @@ fn listen(send: &impl Fn(Update) -> bool, commands: &Sender<Command>) {
 }
 
 fn work(send: &impl Fn(Update) -> bool, commands: &Receiver<Command>) {
+    let mut refresh = REFRESH;
     loop {
-        let command = match commands.recv_timeout(REFRESH) {
+        let command = match commands.recv_timeout(refresh) {
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => Command::Refresh,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let update = match run(command, send) {
+        let result = run(command, send);
+        refresh = next_refresh(refresh, result.is_err());
+        let update = match result {
             Ok(update) => update,
             Err(_) if hid::find().is_err() => Update::Unplugged,
             Err(e) => Update::Failed(format!("{e:#}")),
@@ -133,6 +140,17 @@ fn work(send: &impl Fn(Update) -> bool, commands: &Receiver<Command>) {
         if !send(update) {
             return;
         }
+        thread::sleep(TURN);
+    }
+}
+
+/// Soon after a failure, because another program may just have been using the
+/// mouse, then less and less often.
+fn next_refresh(last: Duration, failed: bool) -> Duration {
+    match failed {
+        false => REFRESH,
+        true if last == REFRESH => RETRY,
+        true => (last * 2).min(REFRESH),
     }
 }
 
@@ -253,4 +271,21 @@ fn save_backup(what: &str, profile: u8, data: &[u8]) -> Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let file = dir.join(format!("{what}-profile{}-{now}.bin", profile + 1));
     backup::write_private(&file, data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tries_again_soon_after_a_failure() {
+        let mut wait = REFRESH;
+        let mut waits = Vec::new();
+        for failed in [true, true, true, true, true, true, true, false, true] {
+            wait = next_refresh(wait, failed);
+            waits.push(wait.as_secs());
+        }
+        // A minute is both the usual and the longest wait.
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 2, 60, 2]);
+    }
 }

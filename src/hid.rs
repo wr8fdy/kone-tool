@@ -19,7 +19,7 @@ const WIRED_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb2), (0x10f5, 0x5015)];
 const CONFIG_COLLECTION: [u8; 8] = [0x06, 0x03, 0xff, 0x0a, 0x00, 0xff, 0xa1, 0x01];
 
 /// The panel applet uses the mouse for well under a second at a time.
-const LOCK_WAIT: Duration = Duration::from_secs(2);
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -218,7 +218,7 @@ impl HidRaw {
             if start.elapsed() > LOCK_WAIT {
                 return Err(e).context("another kone-tool is using the mouse; stop it first");
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(20));
         }
         Ok(Self(file))
     }
