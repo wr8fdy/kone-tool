@@ -14,7 +14,9 @@ kone-tool = { path = ".." }
 git = "https://github.com/pop-os/libcosmic"
 rev = "3479b2fdd44c91d573628afd28888beefbb62ddc"
 default-features = false
-features = ["dbus-config", "multi-window", "tokio", "wayland", "winit"]
+# Without wgpu the CPU draws the window, which is too slow for scrolling on a
+# large screen. It is still used where there is no working graphics driver.
+features = ["dbus-config", "multi-window", "tokio", "wayland", "wgpu", "winit"]
 
 [dev-dependencies]
 serde_json = "1"
