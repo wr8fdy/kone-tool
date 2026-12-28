@@ -1,6 +1,7 @@
 //! The backup file: raw records as hex in JSON, so nothing is lost if this
 //! tool doesn't understand a record yet.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -13,7 +14,7 @@ use crate::protocol::{BUTTONS_LEN, MACRO_LEN, SETTINGS_LEN, SLOTS};
 
 const FORMAT: u32 = 2;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Backup {
     pub format: u32,
     pub created_unix: u64,
@@ -27,22 +28,28 @@ pub struct Backup {
     pub values: Vec<Value>,
     pub profiles: Vec<Profile>,
     pub macros: Vec<MacroRecord>,
+    /// The user's names for the profiles, by number from 1.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub names: BTreeMap<u8, String>,
+    /// Why it was made, if not by request.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Value {
     pub name: String,
     pub data: Hex,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub index: u8,
     pub settings: Option<Hex>,
     pub buttons: Option<Hex>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MacroRecord {
     pub profile: u8,
     pub slot: u8,
@@ -110,6 +117,8 @@ impl Backup {
             values: Vec::new(),
             profiles: Vec::new(),
             macros: Vec::new(),
+            names: BTreeMap::new(),
+            reason: String::new(),
         }
     }
 

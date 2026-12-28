@@ -84,6 +84,14 @@ Profiles can have names, which are kept in
 one: its buttons with their macros, sensor and lights. Macros that aren't saved
 on this PC can't be copied, so their buttons stay as they were.
 
+The backup page saves everything the mouse holds to
+`~/.local/share/kone-tool/mouse-backups/` and puts it back: all profiles with
+their buttons, sensor and lights, the lift-off distance, the names, and the
+macros. It writes only what differs, and backs up the current state first. The
+mouse returns only the macro that was started last, so the macros come from this
+PC. Buttons whose macro isn't known here are listed, and it isn't saved. These
+backups also work with `show`, `restore-buttons` and `restore-settings`.
+
 The button, sensor and lights pages change nothing until you press "Apply to mouse". The window first saves the
 old values to `~/.local/share/kone-tool/backups/`, reads the new ones back, and
 restores the old ones if they differ. The lift-off distance is only read back. It won't save a profile without a left

@@ -39,6 +39,11 @@ impl Names {
         self.names.get(&(profile + 1)).map_or("", String::as_str)
     }
 
+    /// By number from 1.
+    pub fn all(&self) -> &BTreeMap<u8, String> {
+        &self.names
+    }
+
     /// "2 Browser", or "Profile 2" without a name.
     pub fn label(&self, profile: u8) -> String {
         match self.get(profile).trim() {

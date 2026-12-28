@@ -14,4 +14,5 @@ pub mod protocol;
 pub mod script;
 pub mod settings;
 pub mod timers;
+pub mod whole;
 pub mod windows;

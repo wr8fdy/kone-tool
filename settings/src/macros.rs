@@ -1711,7 +1711,7 @@ pub fn listen(event: iced::Event, _: iced::event::Status, _: window::Id) -> Opti
     }
 }
 
-fn ago(seconds: u64) -> String {
+pub fn ago(seconds: u64) -> String {
     let (n, unit) = match seconds {
         0..60 => return "just now".into(),
         60..3600 => (seconds / 60, "minute"),
