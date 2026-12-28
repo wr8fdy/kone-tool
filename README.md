@@ -1,14 +1,23 @@
 # kone-tool
 
-Backs up and inspects the onboard memory of a ROCCAT Kone XP Air on Linux.
+Sets up a ROCCAT Kone XP Air on Linux: buttons, macros, sensor, lights, profiles
+and backups. There is a settings window and a panel applet for the COSMIC
+desktop, a command-line tool, and a library for other interfaces.
 Not affiliated with ROCCAT or Turtle Beach. No warranty; use at your own risk.
+
+![The buttons page of the settings window](docs/images/buttons.png)
+
+| Macros | Lights | Sensor |
+| --- | --- | --- |
+| ![Macros page](docs/images/macros.png) | ![Lights page](docs/images/lights.png) | ![Sensor page](docs/images/sensor.png) |
 
 Only the applet, the settings window and `profile`, `auto`, `write-macro`,
 `bind`, `restore-buttons` and `restore-settings` change anything saved in the
 mouse. `write-macro` replaces the macro in its slot, which can't be read
 first, so rescue it with `watch` before. To verify it, start the macro and run
-`write-macro` again with `--check`. The button commands save the old button table to a file first, read the new one back, and restore
-the old one if it differs. Everything else only reads.
+`write-macro` again with `--check`. The button commands save the old button table
+to a file first, read the new one back, and restore the old one if it differs.
+Everything else only reads.
 
 The tool stops if the mouse doesn't answer plain reads as expected. Writing sets
 a temporary "software is running" flag, cleared on exit. If you interrupt a
@@ -64,11 +73,14 @@ Backups contain your macros, which are keystrokes. Don't publish them.
 
 ## Panel applet and settings window
 
-`cosmic/applet/` is a COSMIC panel applet. It shows the active profile, and clicking it
-switches profiles and shows the battery level. `cosmic/settings/` is a window that shows
-what every button does and changes it, builds and writes macros, and sets the
-sensor and the lights. Building them needs `libxkbcommon-devel` (Fedora's name) and downloads several hundred
-packages:
+<img src="docs/images/panel.png" alt="The menu of the panel applet" width="300" align="right">
+
+`cosmic/applet/` is a COSMIC panel applet. It shows the active profile in the
+colour of its lights. Its menu switches profiles and shows the battery level.
+`cosmic/settings/` is a window that shows what every button does and changes it,
+builds and writes macros, sets the sensor and the lights, copies profiles, and
+backs up the whole mouse. Building them needs `libxkbcommon-devel` (Fedora's
+name) and downloads several hundred packages:
 
     cargo install --locked --path cosmic/applet
     cargo install --locked --path cosmic/settings
@@ -92,10 +104,11 @@ mouse returns only the macro that was started last, so the macros come from this
 PC. Buttons whose macro isn't known here are listed, and it isn't saved. These
 backups also work with `show`, `restore-buttons` and `restore-settings`.
 
-The button, sensor and lights pages change nothing until you press "Apply to mouse". The window first saves the
-old values to `~/.local/share/kone-tool/backups/`, reads the new ones back, and
-restores the old ones if they differ. The lift-off distance is only read back. It won't save a profile without a left
-click.
+The button, sensor and lights pages change nothing until you press "Apply to
+mouse". The window first saves the old values to
+`~/.local/share/kone-tool/backups/`, reads the new ones back, and restores the
+old ones if they differ. The lift-off distance is only read back. It won't save a
+profile without a left click.
 
 The macros page keeps three places apart:
 
@@ -168,7 +181,7 @@ Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
 - Pauses run in ticks of 1/512 s, not in the milliseconds Swarm assumes. See
   `Pause` in `lib/src/decode.rs`. Swarm's 150 ms pauses really last 119 ms.
 - The settings record (`0x46`) ends with one more colour, at bytes 73 to 75. The
-  mouse seems to show it for a moment when it switches to the profile.
+  mouse shows it for a moment when it switches to the profile.
 - The settings record (`0x46`) holds the five DPI values twice, at bytes 7 and
   17, probably one set for each direction. The first project above describes the
   second set as unused. The window always writes both.
