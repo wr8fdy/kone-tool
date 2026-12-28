@@ -8,6 +8,7 @@ pub mod hid;
 pub mod library;
 pub mod link;
 pub mod protocol;
+pub mod script;
 pub mod settings;
 pub mod timers;
 pub mod windows;

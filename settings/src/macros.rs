@@ -1,17 +1,22 @@
-//! The macros page: a library on the PC, an editor, and writing to the mouse.
+//! The macros page: what the mouse holds, a library on the PC with an editor,
+//! and backups.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
-use cosmic::iced::{Alignment, Length};
-use cosmic::widget::{self, svg, text};
+use anyhow::{Context, Result, bail, ensure};
+use cosmic::iced::{self, Alignment, Length, keyboard, mouse, window};
+use cosmic::widget::{self, svg, text, text_editor};
 use cosmic::{Element, theme};
 
-use crate::{accent, choice};
+use crate::recorder::{self, Recorder};
+use crate::{accent, choice, class};
 use kone_tool::actions::{self, Record};
 use kone_tool::decode::{self, EVENTS_LEN, Macro, Playback, macro_trigger, record};
-use kone_tool::library::{self, Content, Library, OnMouse};
+use kone_tool::library::{self, Backups, Content, Library, OnMouse, Saved};
+use kone_tool::protocol::SLOTS;
+use kone_tool::script;
 use kone_tool::timers::{MacroFile, Play, Random, Step, Timer, timers_from_text};
 
 /// Buttons that may hold a macro. Without the plain clicks and scrolling, which
@@ -21,8 +26,31 @@ const TARGETS: [u8; 18] = [
 ];
 const CHART_WIDTH: f32 = 900.0;
 const ROW_HEIGHT: f32 = 36.0;
+/// All rows together, so that the editor below stays in view.
+const CHART_HEIGHT: f32 = 150.0;
+/// Longer macros show only their first second at first.
+const SHORT_MS: f64 = 5000.0;
 /// Rows of the step editor that are shown at most.
 const MAX_ROWS: usize = 60;
+const MAX_BACKUPS: usize = 40;
+const BUSY: &str = "Working with the mouse. This takes up to 15 seconds; don't unplug it.";
+
+/// The parts of the page. They are apart because a macro on the mouse and its
+/// copy on the PC can differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Mouse,
+    Pc,
+    Backups,
+}
+
+/// Ways to change a macro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Record,
+    Edit,
+    Text,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -47,6 +75,8 @@ struct Draft {
     play: Play,
     kind: Kind,
     rows: Vec<Row>,
+    /// Pause after the last step.
+    end: String,
     /// Only for random pauses.
     keys: String,
     min: String,
@@ -76,6 +106,7 @@ impl Draft {
             play: file.play,
             kind: Kind::Timers,
             rows: Vec::new(),
+            end: file.end_ms.to_string(),
             keys: "1 2".into(),
             min: "100".into(),
             max: "150".into(),
@@ -129,6 +160,7 @@ impl Draft {
                         after_ms: number(&r.ms)?,
                     });
                 }
+                file.end_ms = number(&self.end)?;
             }
             Kind::Random => {
                 file.random = Some(Random {
@@ -146,6 +178,18 @@ impl Draft {
 
     fn set_kind(&mut self, kind: Kind) {
         if self.kind == kind {
+            return;
+        }
+        // Whatever it is now can be written out as single steps.
+        if kind == Kind::Steps
+            && let Ok(m) = self.file().and_then(|f| f.build())
+            && let Ok(file) = MacroFile::from_macro(&m)
+        {
+            *self = Self {
+                name: std::mem::take(&mut self.name),
+                play: self.play,
+                ..Self::new(&file)
+            };
             return;
         }
         let mut keys: Vec<String> = Vec::new();
@@ -177,6 +221,28 @@ impl Draft {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Place(Place),
+    /// Show the macro of this button.
+    Live(u8),
+    /// Open the PC's copy of it, or make one.
+    Open,
+    /// Copy it to the PC although a macro of that name is there.
+    Take,
+    /// Position in the list of backups.
+    Restore(usize),
+    Mode(Mode),
+    Record,
+    Stop,
+    Input(u8, bool, Instant),
+    Click(u8),
+    /// A key that no macro can hold.
+    Strange,
+    Unfocused,
+    Even(String),
+    Evenly,
+    Type(text_editor::Action),
+    Copy,
+    End(String),
     Pick(usize),
     New,
     /// Save the macro that was started last.
@@ -221,14 +287,31 @@ enum Question {
     Replace,
 }
 
+/// The text that is being edited, and what it means so far.
+struct Script {
+    content: text_editor::Content<cosmic::Renderer>,
+    file: MacroFile,
+    error: Option<String>,
+}
+
 pub struct Page {
+    place: Place,
+    /// Slot of the button shown in `Place::Mouse`.
+    live: u8,
+    backups: Option<Backups>,
+    saved: Vec<Saved>,
+    mode: Mode,
+    recorder: Option<Recorder>,
+    even: String,
+    script: Option<Script>,
     library: Option<Library>,
     on_mouse: Option<OnMouse>,
     picked: usize,
     /// Unsaved edits, by file.
     drafts: BTreeMap<PathBuf, Draft>,
     say: String,
-    whole: bool,
+    /// Unless chosen, it depends on the length.
+    whole: Option<bool>,
     target: usize,
     /// The last macro written, to compare with the mouse.
     written: Option<(Vec<u8>, Play)>,
@@ -238,22 +321,45 @@ pub struct Page {
 
 impl Page {
     pub fn open() -> Self {
-        let library = Library::default_dir().and_then(Library::open);
         let mut status = String::new();
-        match &library {
-            Ok(l) if !l.skipped.is_empty() => {
-                status = format!("Skipped: {}", l.skipped.join("; "));
+        let mut library = None;
+        let backups = Backups::default_dir().map(Backups::new);
+        let opened = backups.as_ref().map(Clone::clone);
+        let opened = opened.map_err(|e| anyhow::anyhow!("{e:#}"));
+        match opened.and_then(|b| Library::open(Library::default_dir()?, b)) {
+            Ok(l) => {
+                if !l.skipped.is_empty() {
+                    status = format!("Skipped: {}", l.skipped.join("; "));
+                }
+                library = Some(l);
             }
             Err(e) => status = format!("The macro library can't be used: {e:#}"),
-            _ => {}
         }
+        let on_mouse = OnMouse::default_dir().ok().map(OnMouse::open);
+        Self::new(library, on_mouse, backups.ok(), status)
+    }
+
+    fn new(
+        library: Option<Library>,
+        on_mouse: Option<OnMouse>,
+        backups: Option<Backups>,
+        status: String,
+    ) -> Self {
         Self {
-            library: library.ok(),
-            on_mouse: OnMouse::default_dir().ok().map(OnMouse::open),
+            place: Place::Mouse,
+            live: TARGETS[0],
+            backups,
+            saved: Vec::new(),
+            mode: Mode::Edit,
+            recorder: None,
+            even: "50".into(),
+            script: None,
+            library,
+            on_mouse,
             picked: 0,
             drafts: BTreeMap::new(),
             say: String::new(),
-            whole: false,
+            whole: None,
             target: 0,
             written: None,
             question: None,
@@ -274,6 +380,7 @@ impl Page {
 
     /// Preselects the button that was selected on the buttons page.
     pub fn aim(&mut self, slot: u8) {
+        self.live = slot;
         if let Some(i) = TARGETS.iter().position(|&t| t == slot) {
             self.target = i;
         }
@@ -284,13 +391,12 @@ impl Page {
         Some(&entry.content)
     }
 
-    /// `None` for a record from a mouse, which can't be edited.
+    /// `None` if the macro can't be edited.
     fn draft(&self) -> Option<Draft> {
         let entry = self.library.as_ref()?.entries.get(self.picked)?;
-        match (&entry.content, self.drafts.get(&entry.path)) {
-            (_, Some(draft)) => Some(draft.clone()),
-            (Content::File(file), None) => Some(Draft::new(file)),
-            (Content::Record(_), None) => None,
+        match self.drafts.get(&entry.path) {
+            Some(draft) => Some(draft.clone()),
+            None => Some(Draft::new(&entry.content.file().ok()?)),
         }
     }
 
@@ -306,7 +412,7 @@ impl Page {
         else {
             return;
         };
-        if matches!(&entry.content, Content::File(f) if Draft::new(f) == draft) {
+        if entry.content.file().is_ok_and(|f| Draft::new(&f) == draft) {
             self.drafts.remove(&entry.path);
         } else {
             self.drafts.insert(entry.path.clone(), draft);
@@ -315,17 +421,88 @@ impl Page {
     }
 
     fn unsaved(&self) -> bool {
-        self.library
+        let entry = self
+            .library
             .as_ref()
-            .and_then(|l| l.entries.get(self.picked))
-            .is_some_and(|e| self.drafts.contains_key(&e.path))
+            .and_then(|l| l.entries.get(self.picked));
+        entry.is_some_and(|e| self.drafts.contains_key(&e.path)) || self.text_error().is_some()
+    }
+
+    fn text_error(&self) -> Option<&str> {
+        self.script.as_ref()?.error.as_deref()
+    }
+
+    /// Text that can't be read yet would be lost otherwise.
+    fn leave_text(&mut self) -> Result<()> {
+        if let Some(error) = self.text_error() {
+            bail!("correct the text first, or press Revert: {error}");
+        }
+        self.script = None;
+        Ok(())
+    }
+
+    /// Shows the macro as text, unless it is being typed there.
+    fn follow(&mut self) {
+        if self.mode != Mode::Text || self.text_error().is_some() {
+            return;
+        }
+        let Some(file) = self.draft().map(|d| d.file()) else {
+            self.script = None;
+            return;
+        };
+        match (file, &self.script) {
+            (Ok(file), Some(script)) if script::to_text(&script.file) == script::to_text(&file) => {
+            }
+            (Ok(file), _) => {
+                self.script = Some(Script {
+                    content: text_editor::Content::with_text(&script::to_text(&file)),
+                    file,
+                    error: None,
+                });
+            }
+            (Err(_), Some(_)) => {}
+            (Err(e), None) => {
+                self.mode = Mode::Edit;
+                self.status = format!("Can't be shown as text yet: {e:#}");
+            }
+        }
+    }
+
+    fn typed(&mut self, action: text_editor::Action) {
+        let Some(draft) = self.draft() else { return };
+        let Some(script) = &mut self.script else {
+            return;
+        };
+        let edit = action.is_edit();
+        script.content.perform(action);
+        if !edit {
+            return;
+        }
+        let names = MacroFile {
+            name: draft.name.clone(),
+            group: draft.group.clone(),
+            play: draft.play,
+            ..MacroFile::default()
+        };
+        match script::from_text(&script.content.text(), &names) {
+            Ok(file) => {
+                let new = Draft::new(&file);
+                script.file = file;
+                script.error = None;
+                self.edit(|d| *d = new);
+            }
+            Err(e) => script.error = Some(format!("{e:#}")),
+        }
     }
 
     /// The macro as it is on the screen.
     fn build(&self) -> Result<Macro> {
+        if let Some(error) = self.text_error() {
+            bail!("{error}");
+        }
         match self.draft() {
-            Some(draft) => draft.file()?.build(),
-            None => self.content().context("no macro selected")?.build(),
+            Some(draft) if self.unsaved() => draft.file()?.build(),
+            _ => self.content().context("no macro selected")?.build(),
         }
     }
 
@@ -340,14 +517,129 @@ impl Page {
     }
 
     fn save(&mut self) -> Result<()> {
+        if let Some(error) = self.text_error() {
+            bail!("{error}");
+        }
         if !self.unsaved() {
             return Ok(());
         }
         let file = self.draft().context("no macro selected")?.file()?;
         let library = self.library.as_mut().context("no macro library")?;
+        let path = library.entries[self.picked].path.clone();
         library.update(self.picked, file)?;
-        self.drafts.remove(&library.entries[self.picked].path);
+        self.drafts.remove(&path);
         Ok(())
+    }
+
+    /// Saves the macro on the screen under another name; the original goes back
+    /// to what it was.
+    fn copy(&mut self) -> Result<()> {
+        ensure!(self.text_error().is_none(), "correct the text first");
+        let mut file = self.draft().context("it can't be copied")?.file()?;
+        let library = self.library.as_mut().context("no macro library")?;
+        let taken = |n: &str| library.entries.iter().any(|e| e.content.name() == n);
+        if taken(&file.name) {
+            let name = (2..)
+                .map(|n| format!("{} {n}", file.name))
+                .find(|n| !taken(n));
+            file.name = name.context("no free name")?;
+        }
+        file.build()?.encode(0, 0).map_err(anyhow::Error::msg)?;
+        let path = library.entries[self.picked].path.clone();
+        self.picked = library.add(file)?;
+        self.drafts.remove(&path);
+        Ok(())
+    }
+
+    /// Brings a backup back, but as an unsaved change if its macro still exists.
+    fn restore(&mut self, index: usize) -> Result<()> {
+        let saved = self.saved.get(index).context("no such backup")?.clone();
+        let library = self.library.as_mut().context("no macro library")?;
+        let name = saved.content.name();
+        if let Some(i) = library.entries.iter().position(|e| e.id() == saved.id) {
+            let draft = Draft::new(&saved.content.file()?);
+            self.picked = i;
+            self.edit(|d| *d = draft);
+            self.status = if self.unsaved() {
+                format!("This is \"{name}\" from the backup. Save it to keep it, or Revert.")
+            } else {
+                format!("\"{name}\" is the same as the backup.")
+            };
+        } else {
+            self.picked = match saved.content {
+                Content::File(file) => library.add(file)?,
+                Content::Record(data) => library.add_record(&data)?,
+            };
+            self.status = format!("Restored \"{name}\" on this PC.");
+        }
+        self.place = Place::Pc;
+        Ok(())
+    }
+
+    fn list_backups(&mut self) -> Result<()> {
+        self.saved = match &self.backups {
+            Some(backups) => backups.list()?,
+            None => Vec::new(),
+        };
+        self.saved.truncate(MAX_BACKUPS);
+        Ok(())
+    }
+
+    /// What the button in `Place::Mouse` holds, as far as is known.
+    fn live(&self, profile: u8) -> Option<&[u8]> {
+        self.on_mouse.as_ref()?.get(profile, self.live)
+    }
+
+    /// Goes to the PC's copy of a macro on the mouse, ready to be written back.
+    fn open_copy(&mut self, profile: u8, new: bool) -> Result<()> {
+        let data = self.live(profile).context("not known yet")?.to_vec();
+        let copy = self.pc_copy(&data).filter(|(_, same)| *same || !new);
+        let library = self.library.as_mut().context("no macro library")?;
+        self.picked = match copy {
+            Some((i, _)) => i,
+            None => library.add_record(&data)?,
+        };
+        if let Some(i) = TARGETS.iter().position(|&t| t == self.live) {
+            self.target = i;
+        }
+        self.place = Place::Pc;
+        Ok(())
+    }
+
+    /// The entry with the same macro and true, or one with its name and false.
+    fn pc_copy(&self, data: &[u8]) -> Option<(usize, bool)> {
+        let library = self.library.as_ref()?;
+        if let Some(i) = library.find(data) {
+            return Some((i, true));
+        }
+        let name = Macro::decode(data).ok()?.name;
+        let entries = &library.entries;
+        let i = entries.iter().position(|e| e.content.name() == name)?;
+        Some((i, false))
+    }
+
+    pub fn recording(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    pub fn stop(&mut self) {
+        let Some(recorder) = self.recorder.take() else {
+            return;
+        };
+        let steps = recorder.finish(Instant::now());
+        if steps.is_empty() {
+            self.status = "Nothing was recorded.".into();
+            return;
+        }
+        self.edit(|d| {
+            d.kind = Kind::Steps;
+            d.end = "0".into();
+            d.rows = steps
+                .iter()
+                .map(|s| row(&s.key, s.after_ms, s.down))
+                .collect();
+        });
+        self.status = "Recorded, but not saved yet. Revert brings the old steps back.".into();
     }
 
     fn add(&mut self) -> Result<()> {
@@ -384,10 +676,8 @@ impl Page {
         self.save()?;
         let slot = TARGETS[self.target];
         if let Some(on_mouse) = &mut self.on_mouse {
-            if let (Some(old), Some(library)) = (on_mouse.get(profile, slot), &mut self.library) {
-                library.add_record(old)?;
-            }
-            on_mouse.forget(profile, slot)?;
+            let backups = self.backups.as_ref().context("no place for backups")?;
+            on_mouse.replace(profile, slot, backups)?;
         }
         self.written = Some((data.clone(), play));
         Ok(Request::Write {
@@ -438,6 +728,7 @@ impl Page {
             on_mouse.set(data)?;
         }
         let name = library.entries[self.picked].content.name();
+        self.live = slot;
         Ok(format!(
             "Saved \"{name}\" from {} on this PC.",
             place(profile, slot)
@@ -452,6 +743,7 @@ impl Page {
         table: Option<&[u8]>,
     ) -> Option<Request> {
         let result = self.handle(message, profile, table);
+        self.follow();
         result.unwrap_or_else(|e| {
             self.status = format!("Failed: {e:#}");
             None
@@ -465,11 +757,69 @@ impl Page {
         table: Option<&[u8]>,
     ) -> Result<Option<Request>> {
         match message {
+            Message::Place(place) => {
+                if place == Place::Backups {
+                    self.list_backups()?;
+                }
+                self.place = place;
+                self.status.clear();
+            }
+            Message::Live(slot) => {
+                self.live = slot;
+                self.status.clear();
+            }
+            Message::Open | Message::Take => {
+                self.leave_text()?;
+                self.status.clear();
+                self.open_copy(profile, matches!(message, Message::Take))?;
+            }
+            Message::Restore(i) => {
+                self.leave_text()?;
+                self.restore(i)?;
+            }
+            Message::Mode(mode) => {
+                self.leave_text()?;
+                self.mode = mode;
+                self.status.clear();
+            }
+            Message::Record => {
+                self.status.clear();
+                self.recorder = Some(Recorder::new());
+            }
+            Message::Stop => self.stop(),
+            Message::Input(key, down, at) => self.record(key, down, at),
+            Message::Click(key) => self.record(key, true, Instant::now()),
+            Message::Strange => {
+                if let Some(recorder) = &mut self.recorder {
+                    recorder.strange = true;
+                }
+            }
+            Message::Unfocused => {
+                if let Some(recorder) = &mut self.recorder {
+                    recorder.release_all(Instant::now());
+                }
+            }
+            Message::Even(ms) => self.even = ms,
+            Message::Evenly => {
+                let ms = number(&self.even)?.to_string();
+                self.edit(|d| {
+                    d.set_kind(Kind::Steps);
+                    d.rows.iter_mut().for_each(|r| r.ms.clone_from(&ms));
+                });
+            }
+            Message::Type(action) => self.typed(action),
+            Message::Copy => {
+                self.copy()?;
+                self.status = "Saved as a new macro on this PC.".into();
+            }
+            Message::End(ms) => self.edit(|d| d.end = ms),
             Message::Pick(i) => {
+                self.leave_text()?;
                 self.picked = i;
                 self.status.clear();
             }
             Message::New => {
+                self.leave_text()?;
                 self.status.clear();
                 self.add()?;
             }
@@ -477,6 +827,7 @@ impl Page {
             Message::Say(text) => self.say = text,
             Message::Build => {
                 let timers = timers_from_text(&self.say)?;
+                self.leave_text()?;
                 if self.draft().is_none() {
                     self.add()?;
                 }
@@ -517,10 +868,10 @@ impl Page {
             Message::Min(ms) => self.edit(|d| d.min = ms),
             Message::Max(ms) => self.edit(|d| d.max = ms),
             Message::Shuffle => self.edit(|d| d.seed = d.seed.wrapping_add(1)),
-            Message::Whole(whole) => self.whole = whole,
+            Message::Whole(whole) => self.whole = Some(whole),
             Message::Save => {
                 self.save()?;
-                self.status = "Saved on this PC.".into();
+                self.status = "Saved on this PC. The version before is in Backups.".into();
             }
             Message::Revert => {
                 if let Some(e) = self
@@ -530,6 +881,7 @@ impl Page {
                 {
                     self.drafts.remove(&e.path);
                 }
+                self.script = None;
                 self.status.clear();
             }
             Message::Delete => self.question = Some(Question::Delete),
@@ -551,8 +903,9 @@ impl Page {
             Message::Cancel => self.question = None,
             Message::Confirm => match self.question.take() {
                 Some(Question::Delete) => {
+                    self.script = None;
                     self.delete()?;
-                    self.status = "Deleted from this PC.".into();
+                    self.status = "Deleted from this PC. It is still in Backups.".into();
                 }
                 Some(Question::Replace) => return self.write(profile).map(Some),
                 None => {}
@@ -561,12 +914,20 @@ impl Page {
         Ok(None)
     }
 
+    fn record(&mut self, key: u8, down: bool, at: Instant) {
+        if let Some(recorder) = &mut self.recorder
+            && !recorder.add(key, down, at)
+        {
+            self.stop();
+        }
+    }
+
     pub fn dialog(&self, profile: u8) -> Option<Element<'_, Message>> {
         let name = self.content().map(Content::name).unwrap_or_default();
         let (title, body, action) = match self.question? {
             Question::Delete => (
                 format!("Delete \"{name}\"?"),
-                "It is deleted from this PC. A copy on the mouse stays there.".to_string(),
+                "It is deleted from this PC, but stays in Backups. A copy on the mouse stays there too.".to_string(),
                 "Delete",
             ),
             Question::Replace => (
@@ -581,7 +942,7 @@ impl Page {
                         || {
                             "It isn't saved on this PC, and the mouse can't give it back. To keep it, cancel, start it on the mouse and press Save from mouse.".to_string()
                         },
-                        |n| format!("It holds \"{n}\", which stays saved on this PC."),
+                        |n| format!("It holds \"{n}\". That is backed up first, see Backups."),
                     ),
                 "Replace",
             ),
@@ -602,6 +963,191 @@ impl Page {
         table: Option<&[u8]>,
         busy: bool,
     ) -> Element<'a, Message> {
+        if let Some(recorder) = &self.recorder {
+            return recording(recorder);
+        }
+        let places = [
+            ("On the mouse", Place::Mouse),
+            ("On this PC", Place::Pc),
+            ("Backups", Place::Backups),
+        ];
+        let mut head = vec![text::title3("Macros").width(Length::Fill).into()];
+        head.extend(
+            places
+                .into_iter()
+                .map(|(name, p)| choice(name, p == self.place, Message::Place(p)).into()),
+        );
+        let head = widget::row::with_children(head)
+            .spacing(8)
+            .align_y(Alignment::Center);
+        let (page, bar) = match self.place {
+            Place::Mouse => (
+                self.mouse_page(profile, table),
+                self.mouse_bar(table.is_some(), busy),
+            ),
+            Place::Pc => {
+                let built = self.build();
+                let valid = built.is_ok();
+                (self.pc_page(built), self.bar(profile, table, busy, valid))
+            }
+            Place::Backups => (self.backups_page(), text::body(self.status.as_str()).into()),
+        };
+        let page = widget::column::with_children(page)
+            .spacing(12)
+            // Keeps the scrollbar off the content.
+            .padding([0, 14, 0, 0]);
+        widget::column::with_children(vec![
+            head.into(),
+            widget::scrollable(page).height(Length::Fill).into(),
+            bar,
+        ])
+        .spacing(12)
+        .into()
+    }
+
+    fn mouse_page<'a>(&'a self, profile: u8, table: Option<&[u8]>) -> Vec<Element<'a, Message>> {
+        let Some(table) = table else {
+            return vec![text::body("Reading the mouse...").into()];
+        };
+        let slots: Vec<u8> = (0..SLOTS)
+            .filter(|&s| macro_trigger(table, s).is_some())
+            .collect();
+        if slots.is_empty() {
+            return vec![
+                text::body(format!(
+                    "No button in profile {} runs a macro. Choose one under On this PC and write it to a button.",
+                    profile + 1
+                ))
+                .into(),
+            ];
+        }
+        let buttons = slots.iter().map(|&slot| {
+            let name = self.on_mouse.as_ref().and_then(|m| m.name(profile, slot));
+            let label = widget::column::with_children(vec![
+                text::caption(decode::slot_name(slot)).into(),
+                text::body(name.unwrap_or_else(|| "Name unknown".into())).into(),
+            ]);
+            widget::button::custom(label)
+                .class(class(slot == self.live))
+                .padding([6, 12])
+                .on_press(Message::Live(slot))
+                .into()
+        });
+        let mut page = vec![
+            text::body(format!(
+                "Buttons of profile {} that run a macro. Choose another profile at the top.",
+                profile + 1
+            ))
+            .into(),
+            widget::flex_row(buttons.collect::<Vec<_>>())
+                .spacing(8)
+                .into(),
+        ];
+        let Some(trigger) = macro_trigger(table, self.live) else {
+            return page;
+        };
+        let known = self.live(profile);
+        let decoded = known.and_then(|data| Some((data, Macro::decode(data).ok()?)));
+        let Some((data, m)) = decoded else {
+            page.push(
+                text::body("This PC hasn't seen this macro yet. Start it with its button, then press Save from mouse.")
+                    .into(),
+            );
+            return page;
+        };
+        let play = match trigger {
+            "while held" => Play::Hold,
+            "play once" => Play::Once,
+            _ => Play::Toggle,
+        };
+        let open = |label| widget::button::suggested(label).on_press(Message::Open);
+        let (relation, actions): (_, Vec<Element<_>>) = match self.pc_copy(data) {
+            Some((_, true)) => ("This PC has the same version.", vec![open("Edit").into()]),
+            Some((_, false)) => (
+                "The version on this PC is different; the mouse still runs this one.",
+                vec![
+                    widget::button::standard("Copy this one to the PC")
+                        .on_press(Message::Take)
+                        .into(),
+                    open("Open the PC version").into(),
+                ],
+            ),
+            None => (
+                "It isn't in the list on this PC. Editing puts a copy there.",
+                vec![open("Edit").into()],
+            ),
+        };
+        let mut line = vec![text::body(relation).width(Length::Fill).into()];
+        line.extend(actions);
+        page.push(
+            widget::row::with_children(line)
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
+        );
+        page.push(self.timeline(&m, play));
+        page
+    }
+
+    fn mouse_bar(&self, ready: bool, busy: bool) -> Element<'_, Message> {
+        let status = if busy {
+            BUSY
+        } else if self.status.is_empty() {
+            "The mouse can't list its macros, so this shows what was last written or saved from here."
+        } else {
+            &self.status
+        };
+        widget::row::with_children(vec![
+            text::body(status).width(Length::Fill).into(),
+            widget::button::standard("Save from mouse")
+                .on_press_maybe((ready && !busy).then_some(Message::Read))
+                .into(),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn backups_page(&self) -> Vec<Element<'_, Message>> {
+        let mut page = vec![
+            text::body("A copy is kept here whenever a macro is changed, deleted, or replaced on the mouse. Restoring only changes the list on this PC.")
+                .into(),
+        ];
+        if self.saved.is_empty() {
+            page.push(text::body("No backups yet.").into());
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |d| d.as_millis() as u64);
+        for (i, saved) in self.saved.iter().enumerate() {
+            let entries = self.library.iter().flat_map(|l| &l.entries);
+            let origin = if let Some(slot) = library::slot_of(&saved.id) {
+                format!("was on {}", place(slot.0, slot.1))
+            } else if entries.into_iter().any(|e| e.id() == saved.id) {
+                "earlier version".into()
+            } else {
+                "deleted".into()
+            };
+            let ago = ago(now.saturating_sub(saved.unix_ms) / 1000);
+            page.push(
+                widget::row::with_children(vec![
+                    text::body(saved.content.name())
+                        .width(Length::Fixed(220.0))
+                        .into(),
+                    text::body(origin).width(Length::Fill).into(),
+                    text::body(ago).width(Length::Fixed(130.0)).into(),
+                    widget::button::standard("Restore")
+                        .on_press(Message::Restore(i))
+                        .into(),
+                ])
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        }
+        page
+    }
+
+    fn pc_page(&self, built: Result<Macro>) -> Vec<Element<'_, Message>> {
         let mut names = vec![];
         if let Some(library) = &self.library {
             for (i, e) in library.entries.iter().enumerate() {
@@ -623,71 +1169,139 @@ impl Page {
                     .on_press(Message::New)
                     .into(),
             );
-            names.push(
-                widget::button::text("Save from mouse")
-                    .on_press_maybe((!busy && table.is_some()).then_some(Message::Read))
-                    .into(),
-            );
         }
-        let describe = widget::row::with_children(vec![
-            widget::text_input("1 every 100 ms and 2 every 5 s", &self.say)
-                .on_input(Message::Say)
-                .on_submit(|_| Message::Build)
-                .width(Length::Fill)
-                .into(),
-            widget::button::suggested("Build it")
-                .on_press(Message::Build)
-                .into(),
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let mut page = vec![
-            text::title3("Macros").into(),
-            widget::flex_row(names).spacing(8).into(),
-            text::body("Describe the macro").into(),
-            describe.into(),
-        ];
-        let built = self.build();
-        if self.content().is_some() {
-            page.push(match &built {
-                Ok(m) => self.timeline(m),
-                Err(e) => text::body(format!("Can't be built yet: {e:#}")).into(),
-            });
-            page.push(match self.draft() {
-                Some(draft) => editor(&draft),
-                None => text::body(
-                    "This macro was read from a mouse. It can be written, but not edited.",
-                )
-                .into(),
-            });
-        } else if self.library.is_some() {
+        let mut page = vec![widget::flex_row(names).spacing(8).into()];
+        if self.content().is_none() {
+            if self.library.is_some() {
+                page.push(text::body("No macros on this PC yet. Add a new one.").into());
+            }
+            return page;
+        }
+        let timeline = match &built {
+            Ok(m) => self.timeline(m, self.play()),
+            Err(e) => text::body(format!("Can't be built yet: {e:#}")).into(),
+        };
+        let Some(draft) = self.draft() else {
+            let error = self.content().map(Content::file);
+            let error = error.and_then(Result::err).map(|e| format!(": {e:#}"));
+            let error = error.unwrap_or_default();
             page.push(
-                text::body("No macros on this PC yet. Describe one above, or add a new one.")
-                    .into(),
+                text::body(format!("This macro can be written, but not edited{error}.")).into(),
             );
-        }
-        let page = widget::column::with_children(page)
-            .spacing(12)
-            // Keeps the scrollbar off the content.
-            .padding([0, 14, 0, 0]);
+            page.push(timeline);
+            return page;
+        };
+        page.push(head(&draft, self.mode));
+        let body = match self.mode {
+            Mode::Record => self.record_page(),
+            Mode::Edit => {
+                let describe = widget::row::with_children(vec![
+                    text::body("Describe it").width(Length::Fixed(140.0)).into(),
+                    widget::text_input("1 every 100 ms and 2 every 5 s", &self.say)
+                        .on_input(Message::Say)
+                        .on_submit(|_| Message::Build)
+                        .width(Length::Fixed(400.0))
+                        .into(),
+                    widget::button::standard("Build it")
+                        .on_press(Message::Build)
+                        .into(),
+                ])
+                .spacing(8)
+                .align_y(Alignment::Center);
+                widget::column::with_children(vec![describe.into(), editor(&draft)])
+                    .spacing(8)
+                    .into()
+            }
+            Mode::Text => self.text_page(),
+        };
+        // The list of steps can be long; the others have a fixed height.
+        page.extend(match self.mode {
+            Mode::Edit => [timeline, body],
+            _ => [body, timeline],
+        });
+        page
+    }
+
+    fn record_page(&self) -> Element<'_, Message> {
         widget::column::with_children(vec![
-            widget::scrollable(page).height(Length::Fill).into(),
-            self.bar(profile, table, busy, built.is_ok()),
+            text::body("Press Start, then type the macro as you would play it. The pauses are recorded too, and the new steps replace the ones above.")
+                .into(),
+            widget::button::suggested("Start recording")
+                .on_press(Message::Record)
+                .into(),
+            widget::row::with_children(vec![
+                text::body("Or give all steps the same pause, in ms:").into(),
+                widget::text_input("50", &self.even)
+                    .on_input(Message::Even)
+                    .on_submit(|_| Message::Evenly)
+                    .width(Length::Fixed(90.0))
+                    .into(),
+                widget::button::standard("Use it")
+                    .on_press(Message::Evenly)
+                    .into(),
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
         ])
         .spacing(12)
         .into()
     }
 
-    fn timeline(&self, m: &Macro) -> Element<'_, Message> {
+    fn text_page(&self) -> Element<'_, Message> {
+        let Some(script) = &self.script else {
+            return text::body("").into();
+        };
+        let help = [
+            "One action per line:",
+            "tap Q 50",
+            "press LShift",
+            "release LShift",
+            "wait 100",
+            "wait 1.5 s",
+            "",
+            "Or keys that repeat:",
+            "1 every 100 ms",
+            "2 every 5 s",
+            "",
+            "Or uneven pauses:",
+            "random 100 to 150 ms: 1 2",
+        ];
+        let help = help.into_iter().map(|line| text::monotext(line).into());
+        let checked = script
+            .error
+            .clone()
+            .unwrap_or_else(|| "The text is valid.".into());
+        widget::column::with_children(vec![
+            widget::row::with_children(vec![
+                widget::text_editor::TextEditor::new(&script.content)
+                    .on_action(Message::Type)
+                    .font(cosmic::font::mono())
+                    .padding(12)
+                    .height(Length::Fixed(300.0))
+                    .into(),
+                widget::column::with_children(help.collect::<Vec<_>>())
+                    .width(Length::Fixed(260.0))
+                    .into(),
+            ])
+            .spacing(16)
+            .into(),
+            text::body(checked).into(),
+        ])
+        .spacing(8)
+        .into()
+    }
+
+    fn timeline(&self, m: &Macro, play: Play) -> Element<'static, Message> {
         let chart = Chart::new(m);
-        let view = if self.whole {
+        let whole = self.whole.unwrap_or(chart.length <= SHORT_MS);
+        let view = if whole {
             chart.length
         } else {
             chart.length.min(1000.0)
         };
         let length = time(chart.length);
-        let loops = match (self.play(), &m.playback) {
+        let loops = match (play, &m.playback) {
             (Play::Toggle, _) => format!("Repeats every {length} until stopped"),
             (Play::Hold, _) => format!("Repeats every {length} while held"),
             (Play::Once, Playback::Repeat(1)) => format!("Runs once, {length}"),
@@ -696,13 +1310,14 @@ impl Page {
         let mut rows = vec![
             widget::row::with_children(vec![
                 text::heading(loops).width(Length::Fill).into(),
-                choice("First second", !self.whole, Message::Whole(false)).into(),
-                choice("Whole macro", self.whole, Message::Whole(true)).into(),
+                choice("First second", !whole, Message::Whole(false)).into(),
+                choice("Whole macro", whole, Message::Whole(true)).into(),
             ])
             .spacing(6)
             .align_y(Alignment::Center)
             .into(),
         ];
+        let height = (CHART_HEIGHT / chart.keys.len() as f32).clamp(15.0, ROW_HEIGHT);
         let accent = accent();
         for (i, (key, presses)) in chart.keys.iter().enumerate() {
             let color = if i % 2 == 0 {
@@ -710,13 +1325,19 @@ impl Page {
             } else {
                 "#ffa37d"
             };
-            let picture = strip(presses, view, color).into_bytes();
+            let picture = strip(presses, view, height, color).into_bytes();
             rows.push(
                 widget::row::with_children(vec![
-                    text::body(key.clone()).width(Length::Fixed(80.0)).into(),
+                    if height < 24.0 {
+                        text::caption(key.clone())
+                    } else {
+                        text::body(key.clone())
+                    }
+                    .width(Length::Fixed(80.0))
+                    .into(),
                     svg(svg::Handle::from_memory(picture))
                         .width(Length::Fixed(CHART_WIDTH))
-                        .height(Length::Fixed(ROW_HEIGHT))
+                        .height(Length::Fixed(height))
                         .into(),
                 ])
                 .align_y(Alignment::Center)
@@ -746,7 +1367,7 @@ impl Page {
             .align_y(Alignment::Center)
             .into(),
         );
-        widget::container(widget::column::with_children(rows).spacing(6))
+        widget::container(widget::column::with_children(rows).spacing(4))
             .class(theme::Container::Card)
             .padding(12)
             .width(Length::Fill)
@@ -761,11 +1382,11 @@ impl Page {
         valid: bool,
     ) -> Element<'a, Message> {
         let status = if busy {
-            "Working with the mouse. This takes up to 15 seconds; don't unplug it."
+            BUSY
         } else if self.unsaved() && self.status.is_empty() {
             "This macro has changes that aren't saved."
         } else if self.status.is_empty() {
-            "To save a macro from the mouse, start it with its button, then press Save from mouse."
+            "Changes stay on this PC until you press Write to mouse."
         } else {
             &self.status
         };
@@ -791,6 +1412,9 @@ impl Page {
             widget::button::standard("Revert")
                 .on_press_maybe(on(unsaved, Message::Revert))
                 .into(),
+            widget::button::standard("Save as copy")
+                .on_press_maybe(on(picked && valid, Message::Copy))
+                .into(),
             widget::button::standard("Save on PC")
                 .on_press_maybe(on(unsaved && valid, Message::Save))
                 .into(),
@@ -815,19 +1439,22 @@ impl Page {
     }
 }
 
-fn editor<'a>(draft: &Draft) -> Element<'a, Message> {
-    let field = |label: &'static str, input: Element<'a, Message>| -> Element<'a, Message> {
-        widget::row::with_children(vec![
-            text::body(label).width(Length::Fixed(140.0)).into(),
-            input,
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
-    };
-    let input = |hint: &'static str, value: &str, width: f32| {
-        widget::text_input(hint, value.to_string()).width(Length::Fixed(width))
-    };
+fn field<'a>(label: &'static str, input: Element<'a, Message>) -> Element<'a, Message> {
+    widget::row::with_children(vec![
+        text::body(label).width(Length::Fixed(140.0)).into(),
+        input,
+    ])
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn input<'a>(hint: &'static str, value: &str, width: f32) -> widget::TextInput<'a, Message> {
+    widget::text_input(hint, value.to_string()).width(Length::Fixed(width))
+}
+
+/// What all ways of editing have in common.
+fn head<'a>(draft: &Draft, mode: Mode) -> Element<'a, Message> {
     let plays = [
         ("Click to start and stop", Play::Toggle),
         ("While held", Play::Hold),
@@ -836,7 +1463,30 @@ fn editor<'a>(draft: &Draft) -> Element<'a, Message> {
     let plays = plays
         .into_iter()
         .map(|(name, p)| choice(name, p == draft.play, Message::Play(p)).into());
-    let plays = widget::row::with_children(plays.collect::<Vec<_>>()).spacing(6);
+    let modes = [
+        ("Record", Mode::Record),
+        ("Edit", Mode::Edit),
+        ("Text", Mode::Text),
+    ];
+    let modes = modes
+        .into_iter()
+        .map(|(name, m)| choice(name, m == mode, Message::Mode(m)).into());
+    let row = |all: Vec<Element<'a, Message>>| widget::row::with_children(all).spacing(6).into();
+    widget::column::with_children(vec![
+        field(
+            "Name",
+            input("Name", &draft.name, 300.0)
+                .on_input(Message::Name)
+                .into(),
+        ),
+        field("Runs", row(plays.collect())),
+        field("Change it by", row(modes.collect())),
+    ])
+    .spacing(8)
+    .into()
+}
+
+fn editor<'a>(draft: &Draft) -> Element<'a, Message> {
     let kinds = [
         ("Steady rhythm", Kind::Timers),
         ("Uneven pauses", Kind::Random),
@@ -845,21 +1495,12 @@ fn editor<'a>(draft: &Draft) -> Element<'a, Message> {
     let kinds = kinds
         .into_iter()
         .map(|(name, k)| choice(name, k == draft.kind, Message::Kind(k)).into());
-    let mut list = vec![
-        field(
-            "Name",
-            input("Name", &draft.name, 300.0)
-                .on_input(Message::Name)
-                .into(),
-        ),
-        field("Runs", plays.into()),
-        field(
-            "Keys",
-            widget::row::with_children(kinds.collect::<Vec<_>>())
-                .spacing(6)
-                .into(),
-        ),
-    ];
+    let mut list = vec![field(
+        "Keys",
+        widget::row::with_children(kinds.collect::<Vec<_>>())
+            .spacing(6)
+            .into(),
+    )];
     if draft.kind == Kind::Random {
         list.push(field(
             "Keys, in turn",
@@ -935,7 +1576,12 @@ fn editor<'a>(draft: &Draft) -> Element<'a, Message> {
         }
         let hidden = draft.rows.len().saturating_sub(MAX_ROWS);
         if hidden > 0 {
-            list.push(text::body(format!("{hidden} more steps aren't shown.")).into());
+            list.push(
+                text::body(format!(
+                    "{hidden} more steps aren't shown here. Text shows all of them."
+                ))
+                .into(),
+            );
         } else {
             let label = if draft.kind == Kind::Steps {
                 "+ Add a key press"
@@ -944,8 +1590,85 @@ fn editor<'a>(draft: &Draft) -> Element<'a, Message> {
             };
             list.push(widget::button::text(label).on_press(Message::Add).into());
         }
+        if draft.kind == Kind::Steps {
+            list.push(field(
+                "Wait at the end, ms",
+                input("0", &draft.end, 100.0).on_input(Message::End).into(),
+            ));
+        }
     }
     widget::column::with_children(list).spacing(8).into()
+}
+
+/// Fills the page, so that no other field gets the keys.
+fn recording(recorder: &Recorder) -> Element<'_, Message> {
+    let hint = if recorder.strange {
+        "That key can't be stored in a macro."
+    } else {
+        "Shortcuts of the desktop, such as those with Super, may not arrive here."
+    };
+    // Not real buttons: Space or Enter would press those.
+    let area = |label, height| {
+        widget::container(text::body(label))
+            .class(theme::Container::Card)
+            .center_x(Length::Fixed(420.0))
+            .center_y(Length::Fixed(height))
+    };
+    let clicks = widget::mouse_area(area("Click here to record mouse clicks", 120.0))
+        .on_press(Message::Click(0xf0))
+        .on_right_press(Message::Click(0xf1))
+        .on_middle_press(Message::Click(0xf2));
+    let stop = widget::mouse_area(area("Stop", 48.0)).on_press(Message::Stop);
+    let content = widget::column::with_children(vec![
+        text::title3("Recording").into(),
+        text::body(recorder.summary()).into(),
+        clicks.into(),
+        stop.into(),
+        text::caption(hint).into(),
+    ])
+    .spacing(16)
+    .align_x(Alignment::Center);
+    widget::container(content).center(Length::Fill).into()
+}
+
+/// Input for the recorder.
+pub fn listen(event: iced::Event, _: iced::event::Status, _: window::Id) -> Option<Message> {
+    let key = |key, down| match recorder::key_code(key) {
+        Some(code) => Message::Input(code, down, Instant::now()),
+        None => Message::Strange,
+    };
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            physical_key,
+            repeat: false,
+            ..
+        }) => Some(key(physical_key, true)),
+        iced::Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
+            Some(key(physical_key, false))
+        }
+        iced::Event::Mouse(mouse::Event::ButtonReleased(button)) => {
+            let code = match button {
+                mouse::Button::Left => 0xf0,
+                mouse::Button::Right => 0xf1,
+                mouse::Button::Middle => 0xf2,
+                _ => return None,
+            };
+            Some(Message::Input(code, false, Instant::now()))
+        }
+        iced::Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
+        _ => None,
+    }
+}
+
+fn ago(seconds: u64) -> String {
+    let (n, unit) = match seconds {
+        0..60 => return "just now".into(),
+        60..3600 => (seconds / 60, "minute"),
+        3600..86_400 => (seconds / 3600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} {unit}{s} ago")
 }
 
 fn place(profile: u8, slot: u8) -> String {
@@ -968,7 +1691,8 @@ struct Chart {
 
 impl Chart {
     fn new(m: &Macro) -> Self {
-        let length: f64 = m.events.iter().map(|e| e.pause.ms()).sum();
+        let end = f64::from(m.tail_ticks()) * 1000.0 / f64::from(decode::TICKS_PER_SECOND);
+        let length = m.events.iter().map(|e| e.pause.ms()).sum::<f64>() + end;
         let mut keys: Vec<(u8, Vec<(f64, f64)>)> = Vec::new();
         // The first pause belongs to the end of the round before.
         let mut at = -m.events.first().map_or(0.0, |e| e.pause.ms());
@@ -997,19 +1721,20 @@ impl Chart {
     }
 }
 
-fn strip(presses: &[(f64, f64)], view: f64, color: &str) -> String {
+fn strip(presses: &[(f64, f64)], view: f64, row: f32, color: &str) -> String {
     let scale = f64::from(CHART_WIDTH) / view.max(1.0);
     let mut blocks = String::new();
     for (at, long) in presses.iter().filter(|p| p.0 < view) {
         let x = at * scale;
         let width = (long * scale).max(2.0).min(f64::from(CHART_WIDTH) - x);
-        let height = ROW_HEIGHT - 8.0;
+        let gap = row / 9.0;
+        let height = row - 2.0 * gap;
         blocks += &format!(
-            r#"<rect x="{x:.1}" y="4" width="{width:.1}" height="{height}" rx="2" fill="{color}"/>"#
+            r#"<rect x="{x:.1}" y="{gap:.1}" width="{width:.1}" height="{height:.1}" rx="2" fill="{color}"/>"#
         );
     }
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {CHART_WIDTH} {ROW_HEIGHT}" width="{CHART_WIDTH}" height="{ROW_HEIGHT}"><rect width="{CHART_WIDTH}" height="{ROW_HEIGHT}" rx="4" fill="#808080" fill-opacity="0.18"/>{blocks}</svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {CHART_WIDTH} {row}" width="{CHART_WIDTH}" height="{row}"><rect width="{CHART_WIDTH}" height="{row}" rx="4" fill="#808080" fill-opacity="0.18"/>{blocks}</svg>"##
     )
 }
 
@@ -1021,18 +1746,13 @@ mod tests {
     fn page(name: &str) -> Page {
         let dir = std::env::temp_dir().join(format!("kone-page-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Page {
-            library: Some(Library::open(dir.join("macros")).unwrap()),
-            on_mouse: Some(OnMouse::open(dir.join("on-mouse"))),
-            picked: 0,
-            drafts: BTreeMap::new(),
-            say: String::new(),
-            whole: false,
-            target: 0,
-            written: None,
-            question: None,
-            status: String::new(),
-        }
+        let backups = Backups::new(dir.join("backups"));
+        Page::new(
+            Some(Library::open(dir.join("macros"), backups.clone()).unwrap()),
+            Some(OnMouse::open(dir.join("on-mouse"))),
+            Some(backups),
+            String::new(),
+        )
     }
 
     #[test]
@@ -1114,6 +1834,160 @@ mod tests {
         send(&mut p, Message::Delete, &table);
         send(&mut p, Message::Confirm, &table);
         assert!(p.content().is_none());
+    }
+
+    /// Swarm's kind of macro: Q held for about 120 ms, and a pause at the end.
+    fn record_from_swarm() -> Vec<u8> {
+        use kone_tool::decode::{Event, Pause};
+        let event = |long, short, pressed| Event {
+            pause: Pause { long, short },
+            pressed,
+            key: 0x14,
+        };
+        let m = Macro {
+            header_lost: false,
+            group: "Game".into(),
+            name: "swarm".into(),
+            playback: Playback::WhilePressed,
+            events: vec![event(0, 1, true), event(7, 10, false)],
+            tail: 7,
+        };
+        m.encode(4, TARGETS[1]).unwrap()
+    }
+
+    #[test]
+    fn edits_a_macro_from_the_mouse_and_can_go_back() {
+        let mut p = page("live");
+        let table = with_button(&vec![0; BUTTONS_LEN], TARGETS[1], actions::MACRO_TOGGLE);
+        let send = |p: &mut Page, m| p.update(m, 4, Some(&table));
+        let data = record_from_swarm();
+        p.read(&data);
+        assert_eq!((p.live, p.pc_copy(&data)), (TARGETS[1], Some((0, true))));
+
+        // An untouched record is written exactly as it was read.
+        send(&mut p, Message::Open);
+        assert_eq!((p.place, p.target), (Place::Pc, 1));
+        send(&mut p, Message::Write);
+        let Some(Request::Write { data: same, .. }) = send(&mut p, Message::Confirm) else {
+            panic!("not written: {}", p.status);
+        };
+        assert_eq!(same, data);
+        p.written();
+
+        send(&mut p, Message::Key(0, "E".into()));
+        send(&mut p, Message::Key(1, "E".into()));
+        send(&mut p, Message::Write);
+        assert!(matches!(
+            send(&mut p, Message::Confirm),
+            Some(Request::Write { .. })
+        ));
+        assert_eq!(p.pc_copy(&data), Some((0, false)), "same name, other keys");
+
+        send(&mut p, Message::Place(Place::Backups));
+        let slot = library::slot_id(4, TARGETS[1]);
+        let on_mouse = p.saved.iter().position(|s| s.id == slot).unwrap();
+        let edited = p.saved.iter().position(|s| s.id.starts_with("mouse-"));
+        assert_eq!(
+            p.saved[edited.unwrap()].content,
+            Content::Record(data.clone())
+        );
+        // An earlier version comes back into its own macro, unsaved.
+        send(&mut p, Message::Restore(edited.unwrap()));
+        assert!(p.unsaved(), "{}", p.status);
+        assert_eq!(p.draft().unwrap().rows[0].key, "Q");
+        assert_eq!(p.library.as_ref().unwrap().entries.len(), 1);
+        send(&mut p, Message::Revert);
+        // What the button held comes back as a macro of its own.
+        send(&mut p, Message::Place(Place::Backups));
+        send(&mut p, Message::Restore(on_mouse));
+        assert_eq!(p.library.as_ref().unwrap().entries.len(), 2);
+        assert_eq!(p.pc_copy(&data), Some((1, true)));
+    }
+
+    #[test]
+    fn text_and_editor_show_the_same_macro() {
+        let mut p = page("text");
+        let send = |p: &mut Page, m| p.update(m, 0, None);
+        let paste = |p: &mut Page, text: &str| {
+            send(p, Message::Type(text_editor::Action::SelectAll));
+            let paste = text_editor::Edit::Paste(std::sync::Arc::new(text.into()));
+            send(p, Message::Type(text_editor::Action::Edit(paste)));
+        };
+        send(&mut p, Message::New);
+        send(&mut p, Message::Mode(Mode::Text));
+        let shown = p.script.as_ref().unwrap().content.text();
+        assert_eq!(shown.trim(), "1 every 1000 ms");
+
+        paste(&mut p, "tap Q 50\nwait 200\n");
+        assert_eq!(p.text_error(), None);
+        assert_eq!(p.build().unwrap().events.len(), 2);
+        assert_eq!(p.draft().unwrap().end, "200");
+
+        paste(&mut p, "tap Q 50\nwiat 200");
+        assert!(p.text_error().unwrap().contains("line 2"));
+        assert!(p.build().is_err() && p.unsaved());
+        send(&mut p, Message::Mode(Mode::Edit));
+        assert_eq!(p.mode, Mode::Text, "the text would be lost");
+        send(&mut p, Message::Save);
+        assert!(p.status.starts_with("Failed"), "{}", p.status);
+
+        send(&mut p, Message::Revert);
+        assert!(!p.unsaved());
+        let shown = p.script.as_ref().unwrap().content.text();
+        assert_eq!(shown.trim(), "1 every 1000 ms");
+        send(&mut p, Message::Mode(Mode::Edit));
+        assert_eq!(p.mode, Mode::Edit);
+    }
+
+    #[test]
+    fn records_and_saves_as_a_copy() {
+        let mut p = page("record");
+        let send = |p: &mut Page, m| p.update(m, 0, None);
+        send(&mut p, Message::New);
+        send(&mut p, Message::Record);
+        assert!(p.recording());
+        let now = Instant::now();
+        send(&mut p, Message::Input(0x14, true, now));
+        let later = now + std::time::Duration::from_millis(80);
+        send(&mut p, Message::Input(0x14, false, later));
+        send(&mut p, Message::Click(0xf0));
+        send(&mut p, Message::Stop);
+        assert!(!p.recording() && p.unsaved());
+        let rows = p.draft().unwrap().rows;
+        let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["Q", "Q", "LeftClick", "LeftClick"]);
+        assert_eq!((rows[0].ms.as_str(), rows[1].ms.as_str()), ("100", "80"));
+
+        send(&mut p, Message::Copy);
+        let names: Vec<String> = p
+            .library
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.content.name())
+            .collect();
+        assert_eq!(names, ["New macro 1", "New macro 1 2"]);
+        assert!(!p.unsaved());
+        assert_eq!(p.build().unwrap().events.len(), 4);
+
+        // Stopping without a key changes nothing.
+        send(&mut p, Message::Record);
+        send(&mut p, Message::Stop);
+        assert!(!p.unsaved());
+    }
+
+    #[test]
+    fn a_rhythm_can_be_written_out_as_steps() {
+        let file = MacroFile::with_timers("x", timers_from_text("1 every 1 s").unwrap());
+        let mut draft = Draft::new(&file);
+        draft.play = Play::Hold;
+        draft.set_kind(Kind::Steps);
+        assert_eq!((draft.name.as_str(), draft.play), ("x", Play::Hold));
+        assert_eq!(
+            draft.file().unwrap().build().unwrap(),
+            file.build().unwrap()
+        );
     }
 
     #[test]

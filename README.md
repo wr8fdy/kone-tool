@@ -36,7 +36,7 @@ Then replug the mouse.
 `write-macro` takes one of three kinds, see `examples/`:
 
 - `timers`: keys that repeat, each at its own pace
-- `events`: an exact sequence
+- `events`: an exact sequence, with an optional pause at the end (`end_ms`)
 - `random`: keys pressed in turn with uneven pauses. The mouse can't pick random
   numbers, so the pauses are picked in advance and the pattern repeats once the
   macro's memory is used up. Change `seed` to get other pauses.
@@ -84,14 +84,27 @@ old values to `~/.local/share/kone-tool/backups/`, reads the new ones back, and
 restores the old ones if they differ. The lift-off distance is only read back. It won't save a profile without a left
 click.
 
-Macros are kept in `~/.local/share/kone-tool/macros/`, because the mouse can't
-list the ones it holds. The files are the same as for `write-macro`; `.bin`
-records read from a mouse work too, but can't be edited. To save one from the
-mouse, start it with its button and press "Save from mouse".
+The macros page keeps three places apart:
 
-The mouse doesn't tell which macro a button holds either. The window remembers
-it for macros it has written or saved, and shows "name unknown" for others. If
-another program replaces a macro, save it again to correct the name.
+- **On the mouse**: the buttons that run a macro. The mouse can't list its macros,
+  so the window remembers what it has written or saved, and shows "Name unknown"
+  for others. To save one, start it with its button and press "Save from mouse".
+  If another program replaces a macro, do that again.
+- **On this PC**: macros in `~/.local/share/kone-tool/macros/`, which can be
+  edited and written to any button. The files are the same as for `write-macro`.
+  Records read from a mouse (`.bin`) become such files when they are edited.
+- **Backups**: a copy in `~/.local/share/kone-tool/macro-backups/`, made before
+  a macro is changed, deleted, or replaced on the mouse. A macro on the mouse that
+  the window doesn't know can't be backed up; it warns before replacing one.
+
+A macro can be recorded, edited step by step, or written as text:
+
+    press LShift
+    tap Q 50
+    release LShift
+    wait 1.5 s
+
+`tap Q 50` presses Q for 50 ms. Other forms are `1 every 100 ms`, one line per key, and `random 100 to 150 ms: 1 2`.
 
 Later ideas are in [docs/IDEAS.md](docs/IDEAS.md).
 

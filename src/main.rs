@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use kone_tool::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
 use kone_tool::decode::{self, Macro};
 use kone_tool::hid::{self, HidRaw};
+use kone_tool::library::{Backups, OnMouse};
 use kone_tool::protocol::{self, Direct, Mouse, PROFILES, SLOTS};
 use kone_tool::settings::Settings;
 use kone_tool::{actions, auto, timers, windows};
@@ -376,8 +377,13 @@ fn write_macro(profile: u8, slot: u8, file: &Path, dry_run: bool, check: bool) -
         println!("Verified: {place} holds exactly this macro.");
         return Ok(());
     }
+    let mut on_mouse = OnMouse::open(OnMouse::default_dir()?);
+    if on_mouse.replace(profile, slot, &Backups::new(Backups::default_dir()?))? {
+        println!("The macro that was there is backed up; the settings window can restore it.");
+    }
     println!("Writing to {place} (15 s, don't unplug)...");
     mouse.write_macro(&data)?;
+    on_mouse.set(&data)?;
     println!("The mouse confirmed every part, but shows a macro only once it was started.");
     println!("Press {place}, then run the same command with --check.");
     Ok(())

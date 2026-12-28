@@ -15,9 +15,8 @@ use crate::timers::MacroFile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
-    /// Can be edited.
     File(MacroFile),
-    /// A record read from a mouse. Kept as it is.
+    /// A record read from a mouse. Kept as it is until it is edited.
     Record(Vec<u8>),
 }
 
@@ -26,6 +25,14 @@ impl Content {
         match self {
             Self::File(file) => file.name.clone(),
             Self::Record(data) => Macro::decode(data).map_or_else(|e| e.into(), |m| m.name),
+        }
+    }
+
+    /// As a file, which can be edited.
+    pub fn file(&self) -> Result<MacroFile> {
+        match self {
+            Self::File(file) => Ok(file.clone()),
+            Self::Record(_) => MacroFile::from_macro(&self.build()?),
         }
     }
 
@@ -43,8 +50,106 @@ pub struct Entry {
     pub content: Content,
 }
 
+impl Entry {
+    /// Stays the same when the macro is edited or renamed.
+    pub fn id(&self) -> String {
+        let stem = self.path.file_stem().unwrap_or_default();
+        stem.to_string_lossy().into_owned()
+    }
+}
+
+/// A macro as it was before a change.
+#[derive(Debug, Clone)]
+pub struct Saved {
+    /// `Entry::id`, or `slot_id` of the button it was on.
+    pub id: String,
+    pub unix_ms: u64,
+    pub content: Content,
+}
+
+/// Copies made before anything is changed, replaced or deleted.
+#[derive(Debug, Clone)]
+pub struct Backups {
+    dir: PathBuf,
+}
+
+impl Backups {
+    pub fn default_dir() -> Result<PathBuf> {
+        Ok(backup::data_dir()?.join("macro-backups"))
+    }
+
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    /// Does nothing if the last copy is the same.
+    fn keep(&self, id: &str, extension: &str, data: &[u8]) -> Result<()> {
+        let files = self.files()?;
+        let last = files.iter().find(|(_, i, _)| i == id);
+        if last.is_some_and(|(_, _, path)| fs::read(path).is_ok_and(|d| d == data)) {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating {}", self.dir.display()))?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        // Always newer than the others, also within a millisecond.
+        let now = files.first().map_or(now, |(last, ..)| now.max(last + 1));
+        let path = self.dir.join(format!("{now}-{id}.{extension}"));
+        backup::write_private(&path, data).context("backing up the macro")
+    }
+
+    /// Time, id and path, newest first.
+    fn files(&self) -> Result<Vec<(u64, String, PathBuf)>> {
+        let files = match fs::read_dir(&self.dir) {
+            Ok(files) => files,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", self.dir.display())),
+        };
+        let mut found = Vec::new();
+        for file in files {
+            let path = file?.path();
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            if let Some((time, id)) = stem.split_once('-')
+                && let Ok(time) = time.parse()
+            {
+                found.push((time, id.to_owned(), path));
+            }
+        }
+        found.sort_by(|a, b| b.cmp(a));
+        Ok(found)
+    }
+
+    /// Newest first. Files that can't be read are left out.
+    pub fn list(&self) -> Result<Vec<Saved>> {
+        let files = self.files()?.into_iter();
+        Ok(files
+            .filter_map(|(unix_ms, id, path)| {
+                let content = load(&path).ok()??;
+                Some(Saved {
+                    id,
+                    unix_ms,
+                    content,
+                })
+            })
+            .collect())
+    }
+}
+
+/// The profile and slot, if `slot_id` made this.
+pub fn slot_of(id: &str) -> Option<(u8, u8)> {
+    (0..PROFILES)
+        .flat_map(|p| (0..SLOTS).map(move |s| (p, s)))
+        .find(|&(p, s)| slot_id(p, s) == id)
+}
+
+/// Names a button in `Saved::id`.
+pub fn slot_id(profile: u8, slot: u8) -> String {
+    format!("profile{}-slot{slot}", profile + 1)
+}
+
 pub struct Library {
     dir: PathBuf,
+    backups: Backups,
     pub entries: Vec<Entry>,
     /// Files that couldn't be used, and why.
     pub skipped: Vec<String>,
@@ -56,9 +161,10 @@ impl Library {
     }
 
     /// Reads every `.json` and `.bin` file. A missing folder is an empty library.
-    pub fn open(dir: PathBuf) -> Result<Self> {
+    pub fn open(dir: PathBuf, backups: Backups) -> Result<Self> {
         let mut library = Self {
             dir,
+            backups,
             entries: Vec::new(),
             skipped: Vec::new(),
         };
@@ -87,14 +193,22 @@ impl Library {
     pub fn add(&mut self, file: MacroFile) -> Result<usize> {
         fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-        let path = self.dir.join(format!("macro-{now}.json"));
+        let path = self.free_path("macro", "json")?;
         backup::write_private(&path, &serde_json::to_vec_pretty(&file)?)?;
         self.entries.push(Entry {
             path,
             content: Content::File(file),
         });
         Ok(self.entries.len() - 1)
+    }
+
+    /// A name that no other macro has, so that their backups stay apart.
+    fn free_path(&self, kind: &str, extension: &str) -> Result<PathBuf> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        (now..)
+            .map(|n| self.dir.join(format!("{kind}-{n}.{extension}")))
+            .find(|p| !p.with_extension("json").exists() && !p.with_extension("bin").exists())
+            .context("no free file name")
     }
 
     /// Keeps a record read from a mouse. Returns its position, also if it was
@@ -106,8 +220,7 @@ impl Library {
         check(data)?;
         fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-        let path = self.dir.join(format!("mouse-{now}.bin"));
+        let path = self.free_path("mouse", "bin")?;
         backup::write_private(&path, data)?;
         self.entries.push(Entry {
             path,
@@ -127,12 +240,13 @@ impl Library {
         })
     }
 
+    /// Backs up the old version first. A record becomes a file.
     pub fn update(&mut self, index: usize, file: MacroFile) -> Result<()> {
-        let entry = self.entries.get_mut(index).context("no such macro")?;
-        ensure!(
-            matches!(entry.content, Content::File(_)),
-            "a record from the mouse can't be edited"
-        );
+        self.back_up(index)?;
+        let entry = &mut self.entries[index];
+        let path = entry.path.with_extension("json");
+        let same = path == entry.path;
+        ensure!(same || !path.exists(), "{} already exists", path.display());
         // Written next to it and then renamed, so a crash can't leave half a file.
         let new = entry.path.with_extension("json.new");
         match fs::remove_file(&new) {
@@ -140,18 +254,37 @@ impl Library {
             _ => {}
         }
         backup::write_private(&new, &serde_json::to_vec_pretty(&file)?)?;
-        fs::rename(&new, &entry.path)
-            .with_context(|| format!("replacing {}", entry.path.display()))?;
-        entry.content = Content::File(file);
+        fs::rename(&new, &path).with_context(|| format!("replacing {}", path.display()))?;
+        if !same {
+            fs::remove_file(&entry.path)
+                .with_context(|| format!("deleting {}", entry.path.display()))?;
+        }
+        *entry = Entry {
+            path,
+            content: Content::File(file),
+        };
         Ok(())
     }
 
+    /// Backs it up first.
     pub fn delete(&mut self, index: usize) -> Result<()> {
-        let entry = self.entries.get(index).context("no such macro")?;
+        self.back_up(index)?;
+        let entry = &self.entries[index];
         fs::remove_file(&entry.path)
             .with_context(|| format!("deleting {}", entry.path.display()))?;
         self.entries.remove(index);
         Ok(())
+    }
+
+    fn back_up(&self, index: usize) -> Result<()> {
+        let entry = self.entries.get(index).context("no such macro")?;
+        let data =
+            fs::read(&entry.path).with_context(|| format!("reading {}", entry.path.display()))?;
+        let extension = match entry.content {
+            Content::File(_) => "json",
+            Content::Record(_) => "bin",
+        };
+        self.backups.keep(&entry.id(), extension, &data)
     }
 }
 
@@ -219,8 +352,20 @@ impl OnMouse {
         fs::rename(&new, &file).with_context(|| format!("replacing {}", file.display()))
     }
 
-    /// For when a write starts: until it ends, the slot may hold anything.
-    pub fn forget(&mut self, profile: u8, slot: u8) -> Result<()> {
+    /// Call it before writing to a slot: backs up the macro known to be there and
+    /// forgets it, because until the write ends the slot may hold anything.
+    /// Returns whether there was one.
+    pub fn replace(&mut self, profile: u8, slot: u8, backups: &Backups) -> Result<bool> {
+        let known = self.get(profile, slot);
+        if let Some(data) = known {
+            backups.keep(&slot_id(profile, slot), "bin", data)?;
+        }
+        let known = known.is_some();
+        self.forget(profile, slot)?;
+        Ok(known)
+    }
+
+    fn forget(&mut self, profile: u8, slot: u8) -> Result<()> {
         self.records.remove(&(profile, slot));
         match fs::remove_file(self.file(profile, slot)) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
@@ -229,8 +374,7 @@ impl OnMouse {
     }
 
     fn file(&self, profile: u8, slot: u8) -> PathBuf {
-        self.dir
-            .join(format!("profile{}-slot{slot}.bin", profile + 1))
+        self.dir.join(format!("{}.bin", slot_id(profile, slot)))
     }
 }
 
@@ -270,11 +414,15 @@ mod tests {
         let mut held = OnMouse::open(dir.join("held"));
         assert_eq!(held.name(1, 9).as_deref(), Some("x"));
         assert_eq!(held.name(1, 10), None);
-        held.forget(1, 9).unwrap();
-        held.forget(1, 9).unwrap();
+        let backups = Backups::new(dir.join("backups"));
+        assert!(held.replace(1, 9, &backups).unwrap());
+        assert!(!held.replace(1, 9, &backups).unwrap());
+        let saved = backups.list().unwrap();
+        assert_eq!((saved.len(), saved[0].id.as_str()), (1, "profile2-slot9"));
+        assert_eq!(saved[0].content, Content::Record(record.clone()));
         assert_eq!(OnMouse::open(dir.join("held")).name(1, 9), None);
 
-        let mut library = Library::open(dir.join("library")).unwrap();
+        let mut library = Library::open(dir.join("library"), backups).unwrap();
         assert_eq!(library.find(&record), None);
         assert_eq!(library.add_record(&record).unwrap(), 0);
         let elsewhere = file.build().unwrap().encode(3, 10).unwrap();
@@ -289,7 +437,9 @@ mod tests {
     fn keeps_macros_between_runs() {
         let dir = std::env::temp_dir().join(format!("kone-library-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let mut library = Library::open(dir.clone()).unwrap();
+        let backups = Backups::new(dir.join("backups"));
+        let open = || Library::open(dir.clone(), backups.clone()).unwrap();
+        let mut library = open();
         assert!(library.entries.is_empty());
 
         let mut file = MacroFile::with_timers(
@@ -307,7 +457,7 @@ mod tests {
         fs::write(dir.join("broken.json"), "{").unwrap();
         fs::write(dir.join("notes.txt"), "x").unwrap();
 
-        let mut library = Library::open(dir.clone()).unwrap();
+        let mut library = open();
         assert_eq!(library.entries.len(), 2);
         assert_eq!(library.skipped.len(), 1);
         assert!(library.entries.iter().all(|e| e.content.name() == "c"));
@@ -322,9 +472,21 @@ mod tests {
             .iter()
             .position(|e| matches!(e.content, Content::Record(_)))
             .unwrap();
-        assert!(library.update(raw, file).is_err());
+        // Editing a record turns it into a file and keeps the record.
+        let id = library.entries[raw].id();
+        library.update(raw, file).unwrap();
+        assert_eq!(library.entries[raw].id(), id);
+        assert!(dir.join("a.json").exists() && !dir.join("a.bin").exists());
+        assert_eq!(open().entries.len(), 2);
         library.delete(raw).unwrap();
-        assert_eq!(Library::open(dir.clone()).unwrap().entries.len(), 1);
+
+        let saved = backups.list().unwrap();
+        let of_a: Vec<_> = saved.iter().filter(|s| s.id == "a").collect();
+        assert_eq!(of_a.len(), 2, "the edit and the deletion");
+        assert!(matches!(of_a[0].content, Content::File(_)));
+        assert_eq!(of_a[1].content, Content::Record(record));
+        assert_eq!(saved[2].content.name(), "b", "before it was renamed");
+        assert_eq!(open().entries.len(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 }

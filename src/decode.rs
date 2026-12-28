@@ -120,6 +120,11 @@ impl Macro {
 }
 
 impl Macro {
+    /// The pause after the last event.
+    pub fn tail_ticks(&self) -> u32 {
+        20 * u32::from(self.tail / 2)
+    }
+
     /// Bytes of the macro's memory that the events take.
     pub fn size(&self) -> usize {
         let long = |long| if long > 0 { 4 } else { 0 };
@@ -341,9 +346,18 @@ pub fn key_name(key: u8) -> String {
     }
 }
 
-/// The reverse of `key_name`.
+/// The reverse of `key_name`. Also takes "Ctrl", "Shift", "Alt" and "Win" for the
+/// left ones, and a bare number such as "0x99".
 pub fn key_code(name: &str) -> Option<u8> {
-    (0x04..=0xf2).find(|&k| key_name(k).eq_ignore_ascii_case(name))
+    let left = ["Ctrl", "Shift", "Alt", "Win"];
+    if let Some(i) = left.iter().position(|k| k.eq_ignore_ascii_case(name)) {
+        return Some(0xe0 + i as u8);
+    }
+    let named = (0x04..=0xf2).find(|&k| key_name(k).eq_ignore_ascii_case(name));
+    named.or_else(|| {
+        let code = u8::from_str_radix(name.strip_prefix("0x")?, 16).ok()?;
+        (0x04..=0xf2).contains(&code).then_some(code)
+    })
 }
 
 #[cfg(test)]

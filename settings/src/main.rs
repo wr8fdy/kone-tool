@@ -2,6 +2,7 @@
 
 mod drawing;
 mod macros;
+mod recorder;
 mod tuning;
 
 use std::collections::BTreeMap;
@@ -395,12 +396,17 @@ impl cosmic::Application for App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        Subscription::run(|| {
+        let mouse = Subscription::run(|| {
             let (sender, receiver) = futures::channel::mpsc::unbounded();
             link::start(move |update| sender.unbounded_send(update).is_ok());
             receiver
         })
-        .map(Message::Mouse)
+        .map(Message::Mouse);
+        if !self.macros.recording() {
+            return mouse;
+        }
+        let keys = cosmic::iced::event::listen_with(macros::listen).map(Message::Macros);
+        Subscription::batch([mouse, keys])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -410,6 +416,10 @@ impl cosmic::Application for App {
                 if page == Page::Macros && self.page != page {
                     self.macros.aim(self.slot());
                 }
+                if page != Page::Macros {
+                    self.macros.stop();
+                    self.core.set_keyboard_nav(true);
+                }
                 self.page = page;
                 self.show_profile();
             }
@@ -418,7 +428,10 @@ impl cosmic::Application for App {
                 let profile = self.state.map_or(0, |s| s.profile);
                 let table = self.saved.get(&(Block::Buttons, profile));
                 let table = table.map(Vec::as_slice);
-                let command = match self.macros.update(message, profile, table) {
+                let request = self.macros.update(message, profile, table);
+                // Tab and Escape are for the macro while one is recorded.
+                self.core.set_keyboard_nav(!self.macros.recording());
+                let command = match request {
                     Some(macros::Request::Write { data, button }) => {
                         Command::WriteMacro { data, button }
                     }

@@ -23,9 +23,16 @@ pub struct MacroFile {
     /// Or an exact sequence, which is then looped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<Step>,
+    /// Pause after the last of these events, before they start again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub end_ms: u32,
     /// Or keys pressed in turn, with uneven pauses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub random: Option<Random>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// How the button runs the macro. The mouse needs this in two places: in the
@@ -257,7 +264,9 @@ impl MacroFile {
     fn sequence(&self) -> Result<Vec<Event>> {
         let mut held = Vec::new();
         let mut events = Vec::new();
+        // The moment in ms, and in the ticks used so far.
         let mut time = 0;
+        let mut used = 0;
         for s in &self.events {
             let key = key_code(&s.key).with_context(|| format!("unknown key {:?}", s.key))?;
             ensure!(
@@ -270,17 +279,65 @@ impl MacroFile {
             } else {
                 held.retain(|&k| k != key);
             }
-            let before = time;
             time += u64::from(s.after_ms);
+            // The mouse needs a tick between two events.
+            let now = to_ticks(time).max(used + 1);
             events.push(Event {
-                pause: pause(to_ticks(before), to_ticks(time))
+                pause: pause(used, now)
                     .with_context(|| format!("after_ms {} for {}", s.after_ms, s.key))?,
                 pressed: s.down,
                 key,
             });
+            used = now;
         }
         ensure!(held.is_empty(), "a key is never released");
+        // The mouse has a place for a pause after the last event, but whether it
+        // waits there isn't known. Before the first event it does.
+        if self.play != Play::Once
+            && self.end_ms > 0
+            && let Some(first) = events.first_mut()
+        {
+            let end = to_ticks(time + u64::from(self.end_ms)).saturating_sub(used);
+            first.pause = pause(0, u64::from(first.pause.ticks()) + end).context("end_ms")?;
+        }
         Ok(events)
+    }
+
+    /// The exact steps of any macro, to edit them. Every pause keeps its length
+    /// on the mouse.
+    pub fn from_macro(m: &Macro) -> Result<Self> {
+        ensure!(!m.header_lost, "the start of this macro is missing");
+        let play = match m.playback {
+            Playback::WhilePressed => Play::Toggle,
+            Playback::Repeat(1) => Play::Once,
+            _ => bail!("a macro that {} can't be edited", m.playback),
+        };
+        let to_ms = |ticks: u64| (ticks * 1000 + 256) / u64::from(TICKS_PER_SECOND);
+        let mut ticks = 0;
+        // Differences between rounded moments, so that errors don't add up.
+        let mut next = |more: u32| -> Result<u32> {
+            let before = to_ms(ticks);
+            ticks += u64::from(more);
+            Ok(u32::try_from(to_ms(ticks) - before)?)
+        };
+        let mut events = Vec::new();
+        for e in &m.events {
+            events.push(Step {
+                key: key_name(e.key),
+                down: e.pressed,
+                after_ms: next(e.pause.ticks())?,
+            });
+        }
+        let file = Self {
+            name: m.name.clone(),
+            group: m.group.clone(),
+            play,
+            events,
+            end_ms: next(m.tail_ticks())?,
+            ..Self::default()
+        };
+        file.build()?;
+        Ok(file)
     }
 
     /// The fastest key sets the rhythm; the others are pressed in its gaps.
@@ -440,6 +497,52 @@ mod tests {
                 (random.min_ms, random.max_ms, random.seed) = (min, max, seed);
                 file.build().unwrap().encode(0, 0).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn steps_can_follow_at_once_and_end_with_a_pause() {
+        let text = r#"{"name":"x","events":[{"key":"LCtrl","down":true,"after_ms":0},{"key":"C","down":true,"after_ms":0},{"key":"C","down":false,"after_ms":100},{"key":"LCtrl","down":false,"after_ms":0}],"end_ms":1000}"#;
+        let mut file: MacroFile = serde_json::from_str(text).unwrap();
+        let ticks = |f: &MacroFile| -> Vec<u32> {
+            let m = f.build().unwrap();
+            m.events.iter().map(|e| e.pause.ticks()).collect()
+        };
+        // 100 ms are 51 ticks, counted from the start.
+        assert_eq!(ticks(&file), [512, 1, 49, 1]);
+        file.play = Play::Once;
+        assert_eq!(ticks(&file), [1, 1, 49, 1]);
+    }
+
+    /// Uses the owner's own macros, which are not in the repository.
+    #[test]
+    fn any_macro_becomes_editable_without_changing_its_timing() {
+        let mut all = vec![
+            build(&[("1", 100), ("2", 5000)]).unwrap(),
+            build(&[("1", 37), ("2", 37 * 7)]).unwrap(),
+        ];
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/rescued-macros");
+        for file in std::fs::read_dir(dir).into_iter().flatten() {
+            let data = std::fs::read(file.unwrap().path()).unwrap();
+            all.push(Macro::decode(&data).unwrap());
+        }
+        for m in all {
+            let file = MacroFile::from_macro(&m).unwrap();
+            let text = crate::script::to_text(&file);
+            assert_eq!(crate::script::from_text(&text, &file).unwrap(), file);
+            let again = file.build().unwrap();
+            assert_eq!((&again.name, &again.group), (&m.name, &m.group));
+            assert_eq!(again.playback, m.playback);
+            let list = |m: &Macro, more: u32| -> Vec<(u8, bool, u32)> {
+                let mut list: Vec<_> = m
+                    .events
+                    .iter()
+                    .map(|e| (e.key, e.pressed, e.pause.ticks()))
+                    .collect();
+                list[0].2 += more;
+                list
+            };
+            assert_eq!(list(&again, 0), list(&m, m.tail_ticks()));
         }
     }
 
