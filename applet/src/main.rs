@@ -1,17 +1,19 @@
 //! COSMIC panel applet: shows the mouse's active profile and switches it.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::sync::mpsc::Sender;
 
 use cosmic::app::{Core, Task};
 use cosmic::iced::core::window;
 use cosmic::iced::window::Id;
-use cosmic::iced::{Alignment, Length, Rectangle, Subscription};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Rectangle, Subscription};
 use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::widget::{self, autosize, icon, text};
 use cosmic::{Element, applet};
 
-use kone_tool::link::{self, Command, State, Update};
+use kone_tool::link::{self, Block, Command, State, Update};
+use kone_tool::settings::Settings;
 
 static AUTOSIZE_ID: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("kone-applet"));
 const ICON: &[u8] = include_bytes!("../data/mouse-symbolic.svg");
@@ -28,6 +30,10 @@ struct Applet {
     /// `None` while no mouse is connected.
     state: Option<State>,
     error: Option<String>,
+    /// The main colour of each profile's lights, once it is read.
+    colours: BTreeMap<u8, Option<[u8; 3]>>,
+    /// The profile whose lights are being read.
+    reading: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,18 +54,46 @@ impl Applet {
         }
     }
 
+    /// Reads the lights of this profile, unless others are being read.
+    fn read_lights(&mut self, profile: u8) {
+        if self.reading.is_none() && self.commands.is_some() {
+            self.reading = Some(profile);
+            self.send(Command::Read(Block::Settings, profile));
+        }
+    }
+
     fn mouse(&mut self, update: Update) {
         match update {
             Update::Started(commands) => self.commands = Some(commands),
             Update::State(state) => {
                 self.state = Some(state);
                 self.error = None;
+                // They may have been changed in the settings window.
+                self.read_lights(state.profile);
             }
             Update::Profile(profile) => match &mut self.state {
-                Some(state) => state.profile = profile,
+                Some(state) => {
+                    state.profile = profile;
+                    self.read_lights(profile);
+                }
                 None => self.send(Command::Refresh),
             },
-            Update::Failed(error) => self.error = Some(error),
+            Update::Data(Block::Settings, profile, data) => {
+                self.reading = None;
+                let colour = Settings::new(data).ok().and_then(|s| s.main_colour());
+                self.colours.insert(profile, colour);
+                // The active one first, then those not read yet.
+                if let Some(state) = self.state {
+                    let mut wanted = std::iter::once(state.profile).chain(0..state.enabled);
+                    if let Some(next) = wanted.find(|p| !self.colours.contains_key(p)) {
+                        self.read_lights(next);
+                    }
+                }
+            }
+            Update::Failed(error) => {
+                self.reading = None;
+                self.error = Some(error);
+            }
             // Only asked for by the settings window.
             Update::DpiStage(_)
             | Update::Data(..)
@@ -71,8 +105,16 @@ impl Applet {
             Update::Unplugged => {
                 self.state = None;
                 self.error = None;
+                self.reading = None;
+                self.colours.clear();
             }
         }
+    }
+}
+
+impl Applet {
+    fn colour(&self, profile: u8) -> Option<[u8; 3]> {
+        self.colours.get(&profile).copied().flatten()
     }
 }
 
@@ -163,13 +205,18 @@ impl cosmic::Application for Applet {
             Some(state) => (state.profile + 1).to_string(),
             None => "–".into(),
         };
+        let colour = self.state.and_then(|state| self.colour(state.profile));
+        let number: Element<_> = match colour {
+            Some(rgb) => badge(applet.text(number), rgb).into(),
+            None => applet.text(number).into(),
+        };
         let content: Element<_> = if applet.is_horizontal() {
-            widget::row::with_children(vec![mouse.into(), applet.text(number).into()])
+            widget::row::with_children(vec![mouse.into(), number])
                 .spacing(4)
                 .align_y(Alignment::Center)
                 .into()
         } else {
-            widget::column::with_children(vec![mouse.into(), applet.text(number).into()])
+            widget::column::with_children(vec![mouse.into(), number])
                 .align_x(Alignment::Center)
                 .into()
         };
@@ -210,8 +257,10 @@ impl cosmic::Application for Applet {
             for profile in 0..state.enabled {
                 let active = profile == state.profile;
                 let label = text::body(format!("Profile {}", profile + 1)).width(Length::Fill);
-                let mut row = widget::row::with_capacity(2)
+                let mut row = widget::row::with_capacity(3)
+                    .push(dot(self.colour(profile)))
                     .push(label)
+                    .spacing(8)
                     .align_y(Alignment::Center);
                 if active {
                     row = row.push(icon::from_name("object-select-symbolic").size(16));
@@ -241,6 +290,58 @@ impl cosmic::Application for Applet {
     }
 }
 
+fn filled<'a>(
+    content: impl Into<Element<'a, Message>>,
+    rgb: Option<[u8; 3]>,
+    radius: f32,
+) -> widget::Container<'a, Message, cosmic::Theme> {
+    let background = rgb.map(|[r, g, b]| Background::Color(Color::from_rgb8(r, g, b)));
+    let text = rgb.map(readable_on);
+    widget::container(content).class(cosmic::theme::Container::custom(move |_| {
+        widget::container::Style {
+            background,
+            text_color: text,
+            border: Border {
+                radius: radius.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }))
+}
+
+/// The number of the profile on the colour of its lights.
+fn badge<'a>(
+    number: impl Into<Element<'a, Message>>,
+    rgb: [u8; 3],
+) -> widget::Container<'a, Message, cosmic::Theme> {
+    filled(number, Some(rgb), 5.0).padding([0, 6])
+}
+
+/// Takes the same place without a colour, so that the names stay in line.
+fn dot<'a>(rgb: Option<[u8; 3]>) -> widget::Container<'a, Message, cosmic::Theme> {
+    let size = Length::Fixed(12.0);
+    filled(widget::Space::new().width(size).height(size), rgb, 6.0)
+}
+
+/// Black or white, whichever has more contrast (WCAG 2).
+fn readable_on([r, g, b]: [u8; 3]) -> Color {
+    let linear = |c: u8| {
+        let c = f32::from(c) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let light = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+    if (light + 0.05) / 0.05 > 1.05 / (light + 0.05) {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    }
+}
+
 fn open_popup(anchor: Rectangle<i32>) -> cosmic::surface::Action<Message> {
     app_popup::<Applet>(
         |_| Default::default(),
@@ -258,4 +359,51 @@ fn open_popup(anchor: Rectangle<i32>) -> cosmic::surface::Action<Message> {
         },
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_stay_readable() {
+        for (rgb, text) in [
+            ([0, 0, 255], Color::WHITE),
+            ([0x51, 0xff, 0], Color::BLACK),
+            ([0xf6, 0xff, 0x39], Color::BLACK),
+            ([0x40, 0, 0], Color::WHITE),
+        ] {
+            assert_eq!(readable_on(rgb), text, "{rgb:?}");
+        }
+    }
+
+    #[test]
+    fn reads_the_active_profile_then_the_others_once() {
+        let (commands, receiver) = std::sync::mpsc::channel();
+        let mut applet = Applet::default();
+        let state = |profile| {
+            Update::State(State {
+                profile,
+                enabled: 3,
+                battery: None,
+            })
+        };
+        applet.mouse(Update::Started(commands));
+        applet.mouse(state(1));
+        applet.mouse(state(1));
+        for profile in [1, 0, 2] {
+            let asked: Vec<_> = receiver.try_iter().collect();
+            assert_eq!(asked, [Command::Read(Block::Settings, profile)]);
+            applet.mouse(Update::Data(Block::Settings, profile, Vec::new()));
+        }
+        assert_eq!(receiver.try_iter().count(), 0);
+        applet.mouse(Update::Profile(2));
+        applet.mouse(Update::Failed("x".into()));
+        applet.mouse(state(2));
+        assert_eq!(
+            receiver.try_iter().count(),
+            2,
+            "asked again after a failure"
+        );
+    }
 }

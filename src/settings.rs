@@ -35,6 +35,8 @@ pub const EFFECTS: [(u8, &str); 8] = [
     (10, "Colour wave"),
     (19, "Battery level"),
 ];
+/// These choose the colours by themselves.
+const OWN_COLOURS: [u8; 3] = [9, 10, 19];
 pub const STAY_ON: u8 = 255;
 /// What the lights do once the mouse has not been used for a while.
 pub const IDLE_EFFECTS: [(u8, &str); 7] = [
@@ -208,6 +210,23 @@ impl Settings {
         [self.0[at], self.0[at + 1], self.0[at + 2]]
     }
 
+    /// The colour that most of the lights have, or else the wheel's. `None` if
+    /// the lights are off or choose their colours by themselves.
+    pub fn main_colour(&self) -> Option<[u8; 3]> {
+        if self.brightness() == 0 || OWN_COLOURS.contains(&self.effect()) {
+            return None;
+        }
+        let lit: Vec<_> = LIGHTS
+            .iter()
+            .map(|&(light, _)| self.light(light))
+            .filter(|rgb| *rgb != [0; 3])
+            .collect();
+        let shared = lit
+            .iter()
+            .find(|rgb| lit.iter().filter(|other| other == rgb).count() * 2 > lit.len());
+        shared.or(lit.first()).copied()
+    }
+
     pub fn set_light(&mut self, light: usize, rgb: [u8; 3]) {
         let at = LIGHT + 5 * light + 1;
         self.0[at] = 0xff;
@@ -347,5 +366,30 @@ pub mod tests {
         data[40] ^= 1;
         assert!(Settings::new(data).is_err());
         assert!(Settings::new(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn finds_the_main_colour() {
+        let mut s = Settings::new(real()).unwrap();
+        for (light, _) in LIGHTS {
+            s.set_light(light, [light as u8, 0, 0]);
+        }
+        assert_eq!(s.main_colour(), Some([1, 0, 0]), "the wheel's");
+        for light in 3..=5 {
+            s.set_light(light, [0, 9, 0]);
+        }
+        assert_eq!(s.main_colour(), Some([0, 9, 0]), "the most common");
+        for light in 2..=5 {
+            s.set_light(light, [0; 3]);
+        }
+        assert_eq!(s.main_colour(), Some([1, 0, 0]), "the only one lit");
+        s.set_light(1, [0; 3]);
+        assert_eq!(s.main_colour(), None);
+        s.set_light(1, [1, 0, 0]);
+        s.set_effect(9);
+        assert_eq!(s.main_colour(), None);
+        s.set_effect(1);
+        s.set_brightness(0);
+        assert_eq!(s.main_colour(), None);
     }
 }
