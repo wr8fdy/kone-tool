@@ -1,6 +1,6 @@
-# The applet needs many more packages, so plain `cargo build` leaves it out.
+# The applet and the window need many more packages, so plain `cargo build` leaves them out.
 [workspace]
-members = [".", "applet"]
+members = [".", "applet", "settings"]
 default-members = ["."]
 
 [package]

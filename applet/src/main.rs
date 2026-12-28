@@ -1,7 +1,5 @@
 //! COSMIC panel applet: shows the mouse's active profile and switches it.
 
-mod mouse;
-
 use std::sync::LazyLock;
 use std::sync::mpsc::Sender;
 
@@ -13,7 +11,7 @@ use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::widget::{self, autosize, icon, text};
 use cosmic::{Element, applet};
 
-use mouse::{Command, State, Update};
+use kone_tool::link::{self, Command, State, Update};
 
 static AUTOSIZE_ID: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("kone-applet"));
 const ICON: &[u8] = include_bytes!("../data/mouse-symbolic.svg");
@@ -38,6 +36,7 @@ enum Message {
     /// Index from 0.
     Pick(u8),
     PopupOpened,
+    OpenSettings,
     PopupClosed(Id),
     Surface(cosmic::surface::Action<Message>),
 }
@@ -61,6 +60,8 @@ impl Applet {
                 None => self.send(Command::Refresh),
             },
             Update::Failed(error) => self.error = Some(error),
+            // Only asked for by the settings window.
+            Update::Buttons(..) => {}
             Update::Unplugged => {
                 self.state = None;
                 self.error = None;
@@ -98,7 +99,7 @@ impl cosmic::Application for Applet {
     fn subscription(&self) -> Subscription<Message> {
         Subscription::run(|| {
             let (sender, receiver) = futures::channel::mpsc::unbounded();
-            mouse::start(sender);
+            link::start(move |update| sender.unbounded_send(update).is_ok());
             receiver
         })
         .map(Message::Mouse)
@@ -109,6 +110,19 @@ impl cosmic::Application for Applet {
             Message::Mouse(update) => self.mouse(update),
             Message::Pick(profile) => {
                 self.send(Command::Switch(profile));
+                if let Some(id) = self.popup.take() {
+                    return cosmic::task::message(cosmic::Action::Surface(destroy_popup(id)));
+                }
+            }
+            Message::OpenSettings => {
+                // Waiting for it on a thread leaves no zombie process behind.
+                match std::process::Command::new("kone-settings").spawn() {
+                    Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+                    Err(e) => {
+                        self.error = Some(format!("Can't open kone-settings: {e}"));
+                        return Task::none();
+                    }
+                }
                 if let Some(id) = self.popup.take() {
                     return cosmic::task::message(cosmic::Action::Surface(destroy_popup(id)));
                 }
@@ -210,6 +224,9 @@ impl cosmic::Application for Applet {
         if let Some(error) = &self.error {
             content = content.push(applet::padded_control(text::body(error.as_str())));
         }
+        content = content.push(
+            applet::menu_button(text::body("Mouse settings")).on_press(Message::OpenSettings),
+        );
         self.core.applet.popup_container(content).into()
     }
 

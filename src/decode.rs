@@ -252,8 +252,8 @@ pub fn slot_name(slot: u8) -> String {
         "Minus",
         "Thumb T3",
         "Thumb T4",
-        "Wheel tilt A",
-        "Wheel tilt B",
+        "Tilt left",
+        "Tilt right",
         "Easy-Shift",
         "Profile",
     ];

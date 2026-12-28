@@ -3,7 +3,7 @@
 Backs up and inspects the onboard memory of a ROCCAT Kone XP Air on Linux.
 Not affiliated with ROCCAT or Turtle Beach. No warranty; use at your own risk.
 
-Only the applet and `profile`, `auto`, `write-macro`, `bind` and `restore-buttons` change anything saved in
+Only the applet, the settings window and `profile`, `auto`, `write-macro`, `bind` and `restore-buttons` change anything saved in
 the mouse. `write-macro` replaces the macro in its slot, which can't be read
 first, so rescue it with `watch` before. To verify it, start the macro and run
 `write-macro` again with `--check`. The button commands save the old button table to a file first, read the new one back, and restore
@@ -56,19 +56,28 @@ To run it at login:
 
 Backups contain your macros, which are keystrokes. Don't publish them.
 
-## Panel applet
+## Panel applet and settings window
 
 `applet/` is a COSMIC panel applet. It shows the active profile, and clicking it
-switches profiles and shows the battery level. Building it needs
-`libxkbcommon-devel` (Fedora's name) and downloads several hundred packages:
+switches profiles and shows the battery level. `settings/` is a window that shows
+what every button does and changes it. Building them needs `libxkbcommon-devel`
+(Fedora's name) and downloads several hundred packages:
 
     cargo install --locked --path applet
-    cp applet/data/io.github.wr8fdy.KoneApplet.desktop ~/.local/share/applications/
+    cargo install --locked --path settings
+    cp applet/data/*.desktop settings/data/*.desktop ~/.local/share/applications/
 
 Then add "Mouse Profile" in Settings > Desktop > Panel > Configure panel applets.
 
 The mouse announces its own profile button. A switch made by another program
 shows up within a minute, or when the applet is opened.
+
+The window changes nothing until you press "Apply to mouse". It first saves the
+old buttons to `~/.local/share/kone-tool/backups/`, reads the new ones back, and
+restores the old ones if they differ. It won't save a profile without a left
+click. Macros can be put on a button, but not edited there yet.
+
+Later ideas are in [docs/IDEAS.md](docs/IDEAS.md).
 
 ## Protocol
 

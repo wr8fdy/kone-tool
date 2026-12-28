@@ -1,9 +1,11 @@
-//! Shared by the command-line tool and the panel applet.
+//! Shared by the command-line tool, the panel applet and the settings window.
 
+pub mod actions;
 pub mod auto;
 pub mod backup;
 pub mod decode;
 pub mod hid;
+pub mod link;
 pub mod protocol;
 pub mod timers;
 pub mod windows;

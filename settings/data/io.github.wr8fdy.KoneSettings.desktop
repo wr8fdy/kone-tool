@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Kone Mouse Settings
+Comment=Configure a ROCCAT Kone XP Air
+Type=Application
+Exec=kone-settings
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=Mouse;ROCCAT;Kone;Macro;
+Icon=input-mouse
+StartupNotify=true
