@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::actions::{MACRO_HOLD, MACRO_ONCE, MACRO_TOGGLE, Record};
 use crate::decode::{
     EVENTS_LEN, Event, Macro, Pause, Playback, TICKS_PER_SECOND, key_code, key_name,
 };
@@ -14,6 +15,8 @@ pub struct MacroFile {
     pub name: String,
     #[serde(default)]
     pub group: String,
+    #[serde(default, skip_serializing_if = "Play::is_default")]
+    pub play: Play,
     /// Keys that repeat, each at its own pace.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timers: Vec<Timer>,
@@ -23,6 +26,41 @@ pub struct MacroFile {
     /// Or keys pressed in turn, with uneven pauses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub random: Option<Random>,
+}
+
+/// How the button runs the macro. The mouse needs this in two places: in the
+/// macro, whether it loops, and in the button's own record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Play {
+    /// Press to start the loop, press again to stop it.
+    #[default]
+    Toggle,
+    /// Loop while the button is held.
+    Hold,
+    /// One round per press.
+    Once,
+}
+
+impl Play {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn playback(self) -> Playback {
+        match self {
+            Self::Toggle | Self::Hold => Playback::WhilePressed,
+            Self::Once => Playback::Repeat(1),
+        }
+    }
+
+    pub fn button(self) -> Record {
+        match self {
+            Self::Toggle => MACRO_TOGGLE,
+            Self::Hold => MACRO_HOLD,
+            Self::Once => MACRO_ONCE,
+        }
+    }
 }
 
 /// The mouse can't pick random numbers, so the pauses are picked here and the
@@ -192,17 +230,25 @@ impl MacroFile {
     }
 
     pub fn build(&self) -> Result<Macro> {
-        let events = match (&self.random, self.timers.len(), self.events.len()) {
+        let mut events = match (&self.random, self.timers.len(), self.events.len()) {
             (Some(random), 0, 0) => random.events()?,
             (None, 1.., 0) => self.combine_timers()?,
             (None, 0, 1..) => self.sequence()?,
             _ => bail!("a macro file needs exactly one of timers, events or random"),
         };
+        // The first pause continues the rhythm across the loop. Without a loop it
+        // would only delay the first key. Exact steps are left as they are.
+        if self.play == Play::Once
+            && self.events.is_empty()
+            && let Some(first) = events.first_mut()
+        {
+            first.pause = Pause::from_ticks(1).context("no pause")?;
+        }
         Ok(Macro {
             header_lost: false,
             group: self.group.clone(),
             name: self.name.clone(),
-            playback: Playback::WhilePressed,
+            playback: self.play.playback(),
             events,
             tail: 0,
         })
@@ -318,7 +364,6 @@ mod tests {
     fn build(timers: &[(&str, u32)]) -> Result<Macro> {
         MacroFile {
             name: "t".into(),
-            group: String::new(),
             timers: timers
                 .iter()
                 .map(|&(key, every_ms)| Timer {
@@ -326,8 +371,7 @@ mod tests {
                     every_ms,
                 })
                 .collect(),
-            events: Vec::new(),
-            random: None,
+            ..MacroFile::default()
         }
         .build()
     }
@@ -438,6 +482,31 @@ mod tests {
             "1 every 1.2.3 s",
         ] {
             assert!(timers_from_text(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn plays_as_asked() {
+        let read = |play: &str| {
+            let text = format!(
+                r#"{{"name":"x",{play}"timers":[{{"key":"1","every_ms":1000}},{{"key":"2","every_ms":2000}}]}}"#
+            );
+            serde_json::from_str::<MacroFile>(&text).unwrap()
+        };
+        for (text, loops, button) in [
+            ("", [1, 0, 0, 0], [0, 1, 0x02, 0x07]),
+            (r#""play":"toggle","#, [1, 0, 0, 0], [0, 1, 0x02, 0x07]),
+            (r#""play":"hold","#, [1, 0, 0, 0], [0, 1, 0x01, 0x07]),
+            (r#""play":"once","#, [0, 0, 1, 0], [0, 1, 0x00, 0x07]),
+        ] {
+            let file = read(text);
+            let m = file.build().unwrap();
+            assert_eq!(m.encode(0, 9).unwrap()[77..81], loops);
+            assert_eq!(file.play.button(), button);
+            let first = m.events[0].pause.ms();
+            assert_eq!(first < 5.0, file.play == Play::Once, "{first}");
+            let saved = serde_json::to_string(&file).unwrap();
+            assert_eq!(serde_json::from_str::<MacroFile>(&saved).unwrap(), file);
         }
     }
 

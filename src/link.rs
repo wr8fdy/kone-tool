@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::actions::{MACRO, has_left_click};
+use crate::actions::{Record, has_left_click};
 use crate::backup;
 use crate::decode::record;
 use crate::hid::{self, Events, HidRaw};
@@ -29,8 +29,11 @@ pub enum Command {
         old: Vec<u8>,
         new: Vec<u8>,
     },
-    /// Writes an encoded macro and makes its button start it.
-    WriteMacro(Vec<u8>),
+    /// Writes an encoded macro and makes its button start it as `button` says.
+    WriteMacro {
+        data: Vec<u8>,
+        button: Record,
+    },
     /// Compares the last started macro with this one.
     CheckMacro(Vec<u8>),
 }
@@ -131,18 +134,18 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
             mouse.write_buttons(profile, &new)?;
             return Ok(Update::Buttons(profile, new));
         }
-        Command::WriteMacro(data) => {
+        Command::WriteMacro { data, button } => {
             ensure!(data.len() > 4, "not a macro");
             let (profile, slot) = (data[3], data[4]);
             let old = mouse.buttons(profile)?;
-            let new = with_button(&old, slot, MACRO);
+            let new = with_button(&old, slot, button);
             ensure!(
                 has_left_click(&new),
                 "that button is the only left click of profile {}",
                 profile + 1
             );
             mouse.write_macro(&data)?;
-            if record(&old, slot) != MACRO {
+            if record(&old, slot) != button {
                 save_backup(profile, &old)?;
                 mouse
                     .write_buttons(profile, &new)

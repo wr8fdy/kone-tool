@@ -8,8 +8,12 @@ use crate::decode::{key_code, key_name, record};
 pub type Record = [u8; 4];
 
 pub const OFF: Record = [0; 4];
-/// Press once to start the macro in the button's own slot, again to stop.
-pub const MACRO: Record = [0, 1, 0x02, 0x07];
+// These run the macro in the button's own slot.
+/// Press once to start, again to stop.
+pub const MACRO_TOGGLE: Record = [0, 1, 0x02, 0x07];
+/// Runs for as long as the button is held.
+pub const MACRO_HOLD: Record = [0, 1, 0x01, 0x07];
+pub const MACRO_ONCE: Record = [0, 1, 0x00, 0x07];
 const LEFT_CLICK: u16 = 0x0101;
 const SHORTCUT: u8 = 0x06;
 
@@ -133,7 +137,8 @@ impl Group {
             Self::Mouse => plain(&MOUSE),
             Self::Device => plain(&DEVICE),
             Self::Media => plain(&MEDIA),
-            Self::Macro => vec![MACRO],
+            // Playing once also needs a macro that was written not to loop.
+            Self::Macro => vec![MACRO_TOGGLE, MACRO_HOLD],
             Self::Off => vec![OFF],
             Self::Key => {
                 let keys = KEYS.iter().map(|k| (k, 0));
@@ -192,7 +197,9 @@ mod tests {
             ([0, 0x4b, 0x00, 0x06], "PageUp"),
             ([0, 0x06, 0x01, 0x06], "Ctrl+C"),
             ([0, 0x49, 0x00, 0x06], "Insert"),
-            ([0, 1, 0x02, 0x07], "Macro, start and stop"),
+            (MACRO_TOGGLE, "Macro, start and stop"),
+            (MACRO_HOLD, "Macro while held"),
+            (MACRO_ONCE, "Macro, once"),
             ([0, 0, 0x0b, 0x08], "Game mode"),
             ([0, 0, 0x34, 0x12], "Other (1234)"),
         ] {

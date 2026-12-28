@@ -40,6 +40,11 @@ Then replug the mouse.
   numbers, so the pauses are picked in advance and the pattern repeats once the
   macro's memory is used up. Change `seed` to get other pauses.
 
+`"play"` says how the button runs it: `"toggle"` (the default) loops from one
+press to the next, `"hold"` loops while the button is held, and `"once"` runs one
+round. The settings window sets the button to match. After `write-macro`, do that
+with `bind` and `macro`, `macro-hold` or `macro-once`.
+
 ## Profiles by app
 
 Copy `examples/apps.toml` to `~/.config/kone-tool/apps.toml`, edit it, and run
@@ -101,7 +106,8 @@ Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
   checksum, so `watch` can collect them one by one.
 - Bytes 3 and 4 of a loaded record are its real profile and slot.
 - All captured looping macros have loop bytes `01 00 00 00`, and their buttons
-  use mode `0x0702`.
+  use mode `0x0702` (start and stop). `0x0701` (while held) and `0x0700` (once,
+  with loop bytes `00 00 01 00`) come from the first project above.
 - Pauses run in ticks of 1/512 s, not in the milliseconds Swarm assumes. See
   `Pause` in `src/decode.rs`. Swarm's 150 ms pauses really last 119 ms.
 - After a write the new macro can be read back only once it has been started.

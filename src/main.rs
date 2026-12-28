@@ -11,7 +11,7 @@ use kone_tool::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
 use kone_tool::decode::{self, Macro};
 use kone_tool::hid::{self, HidRaw};
 use kone_tool::protocol::{self, Direct, Mouse, PROFILES, SLOTS};
-use kone_tool::{auto, timers, windows};
+use kone_tool::{actions, auto, timers, windows};
 
 /// Thumb T3. Every slot has returned the same data so far.
 const WATCH_SLOT: u8 = 9;
@@ -123,6 +123,10 @@ enum Command {
 enum Action {
     /// Start and stop the macro in the button's own slot
     Macro,
+    /// Run that macro while the button is held
+    MacroHold,
+    /// Run it once; for macro files with "play": "once"
+    MacroOnce,
     VolumeUp,
     VolumeDown,
     Nothing,
@@ -132,7 +136,9 @@ impl Action {
     /// Two parameter bytes, then the action code (little endian).
     fn record(self) -> [u8; 4] {
         match self {
-            Self::Macro => [0, 1, 0x02, 0x07],
+            Self::Macro => actions::MACRO_TOGGLE,
+            Self::MacroHold => actions::MACRO_HOLD,
+            Self::MacroOnce => actions::MACRO_ONCE,
             Self::VolumeUp => [0, 0, 0x07, 0x03],
             Self::VolumeDown => [0, 0, 0x08, 0x03],
             Self::Nothing => [0; 4],

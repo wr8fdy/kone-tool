@@ -286,7 +286,9 @@ impl cosmic::Application for App {
                 let profile = self.state.map_or(0, |s| s.profile);
                 let table = self.saved.get(&profile).map(Vec::as_slice);
                 let command = match self.macros.update(message, profile, table) {
-                    Some(macros::Request::Write(data)) => Command::WriteMacro(data),
+                    Some(macros::Request::Write { data, button }) => {
+                        Command::WriteMacro { data, button }
+                    }
                     Some(macros::Request::Check(data)) => Command::CheckMacro(data),
                     None => return Task::none(),
                 };
@@ -478,7 +480,7 @@ impl App {
         }
         if self.group == Group::Macro {
             list = list.push(text::body(
-                "Press once to start the macro stored for this button, and again to stop it. The macros page puts another macro on it.",
+                "Runs the macro stored for this button. The macros page puts another macro on it, also one that runs once per press.",
             ));
             list = list.push(
                 widget::button::standard("Open macros").on_press(Message::Page(Page::Macros)),

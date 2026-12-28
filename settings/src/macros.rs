@@ -9,10 +9,10 @@ use cosmic::widget::{self, svg, text};
 use cosmic::{Element, theme};
 
 use crate::{accent, choice};
-use kone_tool::actions::{self, MACRO};
-use kone_tool::decode::{self, EVENTS_LEN, Macro, record};
+use kone_tool::actions::{self, Record};
+use kone_tool::decode::{self, EVENTS_LEN, Macro, Playback, macro_trigger, record};
 use kone_tool::library::{Content, Library};
-use kone_tool::timers::{MacroFile, Random, Step, Timer, timers_from_text};
+use kone_tool::timers::{MacroFile, Play, Random, Step, Timer, timers_from_text};
 
 /// Buttons that may hold a macro. Without the plain clicks and scrolling, which
 /// are easy to miss, and Easy-Shift itself.
@@ -44,6 +44,7 @@ struct Row {
 struct Draft {
     name: String,
     group: String,
+    play: Play,
     kind: Kind,
     rows: Vec<Row>,
     /// Only for random pauses.
@@ -72,6 +73,7 @@ impl Draft {
         let mut draft = Self {
             name: file.name.clone(),
             group: file.group.clone(),
+            play: file.play,
             kind: Kind::Timers,
             rows: Vec::new(),
             keys: "1 2".into(),
@@ -107,6 +109,7 @@ impl Draft {
         let mut file = MacroFile {
             name: self.name.trim().into(),
             group: self.group.clone(),
+            play: self.play,
             ..MacroFile::default()
         };
         match self.kind {
@@ -180,6 +183,7 @@ pub enum Message {
     Build,
     Name(String),
     Kind(Kind),
+    Play(Play),
     Key(usize, String),
     Time(usize, String),
     Nudge(usize, bool),
@@ -204,7 +208,7 @@ pub enum Message {
 /// What the window has to do for this page.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
-    Write(Vec<u8>),
+    Write { data: Vec<u8>, button: Record },
     Check(Vec<u8>),
 }
 
@@ -223,7 +227,7 @@ pub struct Page {
     whole: bool,
     target: usize,
     /// The last macro written, to compare with the mouse.
-    written: Option<Vec<u8>>,
+    written: Option<(Vec<u8>, Play)>,
     question: Option<Question>,
     pub status: String,
 }
@@ -309,6 +313,16 @@ impl Page {
         }
     }
 
+    /// Macros read from a mouse don't say how their button ran them. Swarm's
+    /// looping ones were all started and stopped by a press.
+    fn play(&self) -> Play {
+        match (self.draft(), self.build()) {
+            (Some(draft), _) => draft.play,
+            (None, Ok(m)) if m.playback != Playback::WhilePressed => Play::Once,
+            _ => Play::Toggle,
+        }
+    }
+
     fn save(&mut self) -> Result<()> {
         if !self.unsaved() {
             return Ok(());
@@ -346,26 +360,35 @@ impl Page {
     }
 
     fn write(&mut self, profile: u8) -> Result<Request> {
+        let play = self.play();
         let data = self
             .build()?
             .encode(profile, TARGETS[self.target])
             .map_err(anyhow::Error::msg)?;
         self.save()?;
-        self.written = Some(data.clone());
-        Ok(Request::Write(data))
+        self.written = Some((data.clone(), play));
+        Ok(Request::Write {
+            data,
+            button: play.button(),
+        })
     }
 
     pub fn written(&mut self) {
-        if let Some(data) = &self.written {
-            self.status = format!(
-                "Written. Press {} on the mouse to start it and again to stop it, then press Check.",
-                place(data[3], data[4])
-            );
+        if let Some((data, play)) = &self.written {
+            let place = place(data[3], data[4]);
+            let run = match play {
+                Play::Toggle => format!("Press {place} to start it and again to stop it"),
+                Play::Hold => format!("Hold {place} for a moment"),
+                Play::Once => format!("Press {place} and let it finish"),
+            };
+            self.status = format!("Written. {run}, then press Check.");
         }
     }
 
     pub fn checked(&mut self, same: bool) {
-        let Some(data) = &self.written else { return };
+        let Some((data, _)) = &self.written else {
+            return;
+        };
         let place = place(data[3], data[4]);
         self.status = if same {
             format!("Checked: {place} holds exactly this macro.")
@@ -421,6 +444,7 @@ impl Page {
                 self.status = "Built. Check the timeline before you write it.".into();
             }
             Message::Name(name) => self.edit(|d| d.name = name),
+            Message::Play(play) => self.edit(|d| d.play = play),
             Message::Kind(kind) => self.edit(|d| d.set_kind(kind)),
             Message::Key(i, key) => self.edit(|d| d.rows[i].key = key),
             Message::Time(i, ms) => self.edit(|d| d.rows[i].ms = ms),
@@ -466,13 +490,18 @@ impl Page {
             Message::Target(i) => self.target = i,
             Message::Write => {
                 let table = table.context("the mouse's buttons aren't read yet")?;
-                if record(table, TARGETS[self.target]) == MACRO {
+                if macro_trigger(table, TARGETS[self.target]).is_some() {
                     self.question = Some(Question::Replace);
                 } else {
                     return self.write(profile).map(Some);
                 }
             }
-            Message::Check => return Ok(self.written.clone().map(Request::Check)),
+            Message::Check => {
+                return Ok({
+                    let data = self.written.as_ref().map(|(data, _)| data.clone());
+                    data.map(Request::Check)
+                });
+            }
             Message::Cancel => self.question = None,
             Message::Confirm => match self.question.take() {
                 Some(Question::Delete) => {
@@ -590,17 +619,18 @@ impl Page {
         } else {
             chart.length.min(1000.0)
         };
-        let loops = match m.playback {
-            decode::Playback::WhilePressed => {
-                format!("Repeats every {} until stopped", time(chart.length))
-            }
+        let length = time(chart.length);
+        let loops = match (self.play(), &m.playback) {
+            (Play::Toggle, _) => format!("Repeats every {length} until stopped"),
+            (Play::Hold, _) => format!("Repeats every {length} while held"),
+            (Play::Once, Playback::Repeat(1)) => format!("Runs once, {length}"),
             _ => format!("Takes {}, {}", time(chart.length), m.playback),
         };
         let mut rows = vec![
             widget::row::with_children(vec![
                 text::heading(loops).width(Length::Fill).into(),
                 choice("First second", !self.whole, Message::Whole(false)).into(),
-                choice("Whole loop", self.whole, Message::Whole(true)).into(),
+                choice("Whole macro", self.whole, Message::Whole(true)).into(),
             ])
             .spacing(6)
             .align_y(Alignment::Center)
@@ -725,6 +755,15 @@ fn editor<'a>(draft: &Draft) -> Element<'a, Message> {
     let input = |hint: &'static str, value: &str, width: f32| {
         widget::text_input(hint, value.to_string()).width(Length::Fixed(width))
     };
+    let plays = [
+        ("Click to start and stop", Play::Toggle),
+        ("While held", Play::Hold),
+        ("Once per press", Play::Once),
+    ];
+    let plays = plays
+        .into_iter()
+        .map(|(name, p)| choice(name, p == draft.play, Message::Play(p)).into());
+    let plays = widget::row::with_children(plays.collect::<Vec<_>>()).spacing(6);
     let kinds = [
         ("Steady rhythm", Kind::Timers),
         ("Uneven pauses", Kind::Random),
@@ -740,9 +779,13 @@ fn editor<'a>(draft: &Draft) -> Element<'a, Message> {
                 .on_input(Message::Name)
                 .into(),
         ),
-        widget::row::with_children(kinds.collect::<Vec<_>>())
-            .spacing(6)
-            .into(),
+        field("Runs", plays.into()),
+        field(
+            "Keys",
+            widget::row::with_children(kinds.collect::<Vec<_>>())
+                .spacing(6)
+                .into(),
+        ),
     ];
     if draft.kind == Kind::Random {
         list.push(field(
@@ -944,7 +987,7 @@ mod tests {
     fn builds_saves_and_asks_before_replacing() {
         let mut p = page("write");
         let table = vec![0; BUTTONS_LEN];
-        let mut send = |p: &mut Page, m, t: &[u8]| p.update(m, 2, Some(t));
+        let send = |p: &mut Page, m, t: &[u8]| p.update(m, 2, Some(t));
         send(&mut p, Message::New, &table);
         send(
             &mut p,
@@ -954,20 +997,30 @@ mod tests {
         send(&mut p, Message::Build, &table);
         assert!(p.unsaved());
 
-        let Some(Request::Write(data)) = send(&mut p, Message::Write, &table) else {
+        let Some(Request::Write { data, button }) = send(&mut p, Message::Write, &table) else {
             panic!("not written: {}", p.status);
         };
         assert_eq!(&data[3..5], [2, TARGETS[0]]);
+        assert_eq!(button, actions::MACRO_TOGGLE);
         assert!(!p.unsaved(), "writing also saves");
 
-        let taken = with_button(&table, TARGETS[0], MACRO);
+        let taken = with_button(&table, TARGETS[0], actions::MACRO_HOLD);
         assert_eq!(send(&mut p, Message::Write, &taken), None);
         assert_eq!(send(&mut p, Message::Cancel, &taken), None);
         assert_eq!(send(&mut p, Message::Confirm, &taken), None);
         send(&mut p, Message::Write, &taken);
         assert_eq!(
             send(&mut p, Message::Confirm, &taken),
-            Some(Request::Write(data))
+            Some(Request::Write { data, button })
+        );
+
+        send(&mut p, Message::Play(Play::Once), &table);
+        let Some(Request::Write { data, button }) = send(&mut p, Message::Write, &table) else {
+            panic!("not written: {}", p.status);
+        };
+        assert_eq!(
+            (&data[77..81], button),
+            (&[0, 0, 1, 0][..], actions::MACRO_ONCE)
         );
 
         send(&mut p, Message::Time(0, "abc".into()), &table);
