@@ -11,20 +11,32 @@ use crate::backup;
 use crate::decode::{Macro, record};
 use crate::hid::{self, Events, HidRaw};
 use crate::protocol::{Direct, Mouse, with_button};
+use crate::settings;
 
 /// The mouse announces its own profile button, but not a switch made by
 /// another program, and not the battery level.
 const REFRESH: Duration = Duration::from_secs(60);
 const RECONNECT: Duration = Duration::from_secs(2);
 
+/// What is read and written as one piece.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Block {
+    Buttons,
+    /// Sensor and lights.
+    Settings,
+    /// One byte, for the whole mouse; the profile makes no difference.
+    LiftOff,
+}
+
 /// Profiles are counted from 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Refresh,
     Switch(u8),
-    ReadButtons(u8),
-    /// Writes `new`, but only if the mouse still holds `old`.
-    WriteButtons {
+    Read(Block, u8),
+    /// Turns `old`, which the mouse held before, into `new`.
+    Write {
+        block: Block,
         profile: u8,
         old: Vec<u8>,
         new: Vec<u8>,
@@ -47,8 +59,10 @@ pub enum Update {
     State(State),
     /// The mouse switched by itself.
     Profile(u8),
-    /// What the mouse holds, also after a write.
-    Buttons(u8, Vec<u8>),
+    /// What the mouse holds.
+    Data(Block, u8, Vec<u8>),
+    /// What it holds after `Command::Write`.
+    Written(Block, u8, Vec<u8>),
     MacroWritten,
     MacroChecked(bool),
     MacroRead(Vec<u8>),
@@ -121,21 +135,54 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
         Command::Switch(profile) => {
             mouse.set_profile(profile)?;
         }
-        Command::ReadButtons(profile) => {
-            return Ok(Update::Buttons(profile, mouse.buttons(profile)?));
+        Command::Read(block, profile) => {
+            let data = match block {
+                Block::Buttons => mouse.buttons(profile)?,
+                Block::Settings => mouse.settings(profile)?,
+                Block::LiftOff => vec![mouse.lift_off()?],
+            };
+            return Ok(Update::Data(block, profile, data));
         }
-        Command::WriteButtons { profile, old, new } => {
+        Command::Write {
+            block: Block::LiftOff,
+            profile,
+            new,
+            ..
+        } => {
+            let height = *new.first().context("no lift-off height")?;
+            mouse.set_lift_off(height)?;
+            return Ok(Update::Written(Block::LiftOff, profile, new));
+        }
+        Command::Write {
+            block: Block::Settings,
+            profile,
+            old,
+            new,
+        } => {
+            let now = mouse.settings(profile)?;
+            let new = settings::merge(&now, &old, &new)?;
+            save_backup("settings", profile, &now)?;
+            mouse.write_settings(profile, &new)?;
+            let data = new.bytes().to_vec();
+            return Ok(Update::Written(Block::Settings, profile, data));
+        }
+        Command::Write {
+            block: Block::Buttons,
+            profile,
+            old,
+            new,
+        } => {
             let now = mouse.buttons(profile)?;
             if now != old {
-                send(Update::Buttons(profile, now));
+                send(Update::Data(Block::Buttons, profile, now));
                 anyhow::bail!(
                     "another program changed profile {}, so nothing was saved; check it and try again",
                     profile + 1
                 );
             }
-            save_backup(profile, &now)?;
+            save_backup("buttons", profile, &now)?;
             mouse.write_buttons(profile, &new)?;
-            return Ok(Update::Buttons(profile, new));
+            return Ok(Update::Written(Block::Buttons, profile, new));
         }
         Command::WriteMacro { data, button } => {
             ensure!(data.len() > 4, "not a macro");
@@ -149,11 +196,11 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
             );
             mouse.write_macro(&data)?;
             if record(&old, slot) != button {
-                save_backup(profile, &old)?;
+                save_backup("buttons", profile, &old)?;
                 mouse
                     .write_buttons(profile, &new)
                     .context("the macro is written, but its button wasn't changed")?;
-                send(Update::Buttons(profile, new));
+                send(Update::Data(Block::Buttons, profile, new));
             }
             return Ok(Update::MacroWritten);
         }
@@ -187,10 +234,10 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
     }))
 }
 
-fn save_backup(profile: u8, buttons: &[u8]) -> Result<()> {
+fn save_backup(what: &str, profile: u8, data: &[u8]) -> Result<()> {
     let dir = backup::data_dir()?.join("backups");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    let file = dir.join(format!("buttons-profile{}-{now}.bin", profile + 1));
-    backup::write_private(&file, buttons)
+    let file = dir.join(format!("{what}-profile{}-{now}.bin", profile + 1));
+    backup::write_private(&file, data)
 }

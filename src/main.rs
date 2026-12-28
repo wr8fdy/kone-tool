@@ -11,6 +11,7 @@ use kone_tool::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
 use kone_tool::decode::{self, Macro};
 use kone_tool::hid::{self, HidRaw};
 use kone_tool::protocol::{self, Direct, Mouse, PROFILES, SLOTS};
+use kone_tool::settings::Settings;
 use kone_tool::{actions, auto, timers, windows};
 
 /// Thumb T3. Every slot has returned the same data so far.
@@ -18,7 +19,8 @@ const WATCH_SLOT: u8 = 9;
 
 /// Back up and inspect the onboard memory of a ROCCAT Kone XP Air.
 ///
-/// Only profile, auto, write-macro, bind and restore-buttons change anything saved in the mouse.
+/// Only profile, auto, write-macro, bind, restore-buttons and restore-settings
+/// change anything saved in the mouse.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -108,6 +110,16 @@ enum Command {
         /// Profile, 1 to 5
         #[arg(value_parser = clap::value_parser!(u8).range(1..=5))]
         profile: u8,
+        /// From `backup`, or a .bin file saved before a change
+        file: PathBuf,
+    },
+    /// Write one profile's sensor and lighting settings from a backup file
+    /// (changes the mouse)
+    RestoreSettings {
+        /// Profile, 1 to 5
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=5))]
+        profile: u8,
+        /// From `backup`, or a .bin file saved before a change
         file: PathBuf,
     },
     /// List the macros in a backup file
@@ -183,12 +195,12 @@ fn main() -> Result<()> {
             Ok(protocol::with_button(table, slot, action.record()))
         }),
         Command::RestoreButtons { profile, file } => {
-            let backup = Backup::load(&file)?;
-            let saved = backup.profiles.iter().find(|p| p.index == profile - 1);
-            let Some(saved) = saved.and_then(|p| p.buttons.as_ref()) else {
-                bail!("{} has no buttons for profile {profile}", file.display());
-            };
-            change_buttons(profile - 1, |_| Ok(saved.0.clone()))
+            let table = saved_block(&file, profile, |p| p.buttons.as_ref())?;
+            change_buttons(profile - 1, |_| Ok(table.clone()))
+        }
+        Command::RestoreSettings { profile, file } => {
+            let saved = saved_block(&file, profile, |p| p.settings.as_ref())?;
+            restore_settings(profile - 1, saved)
         }
         Command::Show { file, events } => show(&Backup::load(&file)?, events),
     }
@@ -423,6 +435,37 @@ fn measure() -> Result<()> {
             times.iter().sum::<f64>() / times.len() as f64
         );
     }
+    Ok(())
+}
+
+/// One profile's part of a backup, or a whole .bin file, whose own header says
+/// what it is; that is checked before writing.
+fn saved_block(file: &Path, profile: u8, part: fn(&Profile) -> Option<&Hex>) -> Result<Vec<u8>> {
+    if file.extension().is_some_and(|e| e == "bin") {
+        return fs::read(file).with_context(|| format!("reading {}", file.display()));
+    }
+    let backup = Backup::load(file)?;
+    let saved = backup.profiles.iter().find(|p| p.index == profile - 1);
+    saved
+        .and_then(part)
+        .map(|data| data.0.clone())
+        .with_context(|| format!("{} has nothing for profile {profile}", file.display()))
+}
+
+fn restore_settings(profile: u8, saved: Vec<u8>) -> Result<()> {
+    let new = Settings::new(saved)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut mouse = Mouse::connect(HidRaw::open(&hid::find()?)?)?;
+    let before = mouse.settings(profile)?;
+    if before == new.bytes() {
+        println!("Same settings as before; nothing was written.");
+        return Ok(());
+    }
+    let file = PathBuf::from(format!("settings-profile{}-{now}.bin", profile + 1));
+    backup::write_private(&file, &before)?;
+    println!("Previous settings saved to {}", file.display());
+    mouse.write_settings(profile, &new)?;
+    println!("Written, and verified by reading back.");
     Ok(())
 }
 

@@ -1,21 +1,24 @@
-//! Settings window for the mouse: a buttons page and a macros page.
+//! Settings window for the mouse.
 
 mod drawing;
 mod macros;
+mod tuning;
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::{Alignment, Length, Size, Subscription};
+use cosmic::widget::color_picker::ColorPickerUpdate;
 use cosmic::widget::{self, svg, text};
 use cosmic::{ApplicationExt, Element, executor, theme};
 
 use drawing::Spot;
 use kone_tool::actions::{self, Group, Record};
 use kone_tool::decode::record;
-use kone_tool::link::{self, Command, State, Update};
+use kone_tool::link::{self, Block, Command, State, Update};
 use kone_tool::protocol::{SLOTS, with_button};
+use kone_tool::settings::{self, Settings as Tuning};
 
 /// First slot of the layer that is active while Easy-Shift is held.
 const SHIFTED: u8 = 15;
@@ -30,6 +33,19 @@ fn main() -> cosmic::iced::Result {
 enum Page {
     Buttons,
     Macros,
+    Sensor,
+    Lights,
+}
+
+/// What is saved as one piece, and in which profile.
+type Key = (Block, u8);
+const LIFT_OFF: Key = (Block::LiftOff, 0);
+
+/// A step that can be undone.
+struct Edit {
+    page: Page,
+    key: Key,
+    before: Vec<u8>,
 }
 
 struct App {
@@ -41,16 +57,18 @@ struct App {
     commands: Option<Sender<Command>>,
     /// `None` while no mouse is connected.
     state: Option<State>,
-    /// Button tables by profile: on the mouse, and as edited here.
-    saved: BTreeMap<u8, Vec<u8>>,
-    edited: BTreeMap<u8, Vec<u8>>,
-    /// Profile and its table before each edit.
-    history: Vec<(u8, Vec<u8>)>,
+    /// As the mouse holds it, and as edited here.
+    saved: BTreeMap<Key, Vec<u8>>,
+    edited: BTreeMap<Key, Vec<u8>>,
+    history: Vec<Edit>,
+    /// A slider is being moved, which is undone as one step.
+    sliding: bool,
+    picker: tuning::Picker,
     /// Input, 0 to 14, and whether the Easy-Shift layer is shown.
     input: u8,
     shifted: bool,
     group: Group,
-    /// Profiles that are being written.
+    /// Pieces that are being written.
     writing: usize,
     status: String,
 }
@@ -60,6 +78,7 @@ enum Message {
     Mouse(Update),
     Page(Page),
     Macros(macros::Message),
+    Tuning(tuning::Message),
     Profile(u8),
     Input(u8),
     Layer(bool),
@@ -81,31 +100,44 @@ impl App {
     }
 
     fn table(&self) -> Option<&Vec<u8>> {
-        self.edited.get(&self.state?.profile)
+        self.edited.get(&(Block::Buttons, self.state?.profile))
     }
 
-    /// Shows the group that the selected button's action belongs to.
-    fn follow_group(&mut self) {
+    fn tuning(&self) -> Option<anyhow::Result<Tuning>> {
+        let key = (Block::Settings, self.state?.profile);
+        Some(Tuning::new(self.edited.get(&key)?.clone()))
+    }
+
+    /// Shows what the selected button and light hold now.
+    fn follow(&mut self) {
         if let Some(table) = self.table() {
             self.group = Group::of(record(table, self.slot()));
+        }
+        if let Some(Ok(tuning)) = self.tuning() {
+            self.picker.follow(&tuning);
         }
     }
 
     fn show_profile(&mut self) {
         let Some(state) = self.state else { return };
-        if self.edited.contains_key(&state.profile) {
-            self.follow_group();
-        } else {
-            self.send(Command::ReadButtons(state.profile));
+        self.sliding = false;
+        if !self.edited.contains_key(&(Block::Buttons, state.profile)) {
+            self.send(Command::Read(Block::Buttons, state.profile));
         }
+        // Read every time: the mouse's own buttons change the DPI stage.
+        if matches!(self.page, Page::Sensor | Page::Lights) {
+            self.send(Command::Read(Block::Settings, state.profile));
+            self.send(Command::Read(Block::LiftOff, 0));
+        }
+        self.follow();
     }
 
-    fn changed(&self) -> Vec<u8> {
-        let differs = |(p, t): &(&u8, &Vec<u8>)| self.saved.get(p) != Some(t);
+    fn changed(&self) -> Vec<Key> {
+        let differs = |(key, data): &(&Key, &Vec<u8>)| self.saved.get(key) != Some(data);
         self.edited
             .iter()
             .filter(differs)
-            .map(|(p, _)| *p)
+            .map(|(key, _)| *key)
             .collect()
     }
 
@@ -128,7 +160,15 @@ impl App {
                     self.show_profile();
                 }
             }
-            Update::Buttons(profile, table) => self.loaded(profile, table),
+            Update::Data(block, profile, data) => self.loaded((block, profile), data),
+            Update::Written(block, profile, data) => {
+                self.loaded((block, profile), data);
+                self.writing = self.writing.saturating_sub(1);
+                if self.writing == 0 && self.changed().is_empty() {
+                    self.history.clear();
+                    self.status = "Saved and checked. The previous values are backed up.".into();
+                }
+            }
             Update::MacroWritten => {
                 self.macro_busy = false;
                 self.macros.written();
@@ -164,53 +204,90 @@ impl App {
         }
     }
 
-    fn loaded(&mut self, profile: u8, table: Vec<u8>) {
+    fn loaded(&mut self, key: Key, data: Vec<u8>) {
         // Unsaved edits are kept, on top of what the mouse holds now.
-        let mut edited = table.clone();
-        if let (Some(old), Some(mine)) = (self.saved.get(&profile), self.edited.get(&profile)) {
-            for slot in 0..SLOTS {
-                if record(mine, slot) != record(old, slot) {
-                    edited = with_button(&edited, slot, record(mine, slot));
-                }
-            }
-        }
-        if self.writing == 0 {
+        let edited = match (self.saved.get(&key), self.edited.get(&key)) {
+            (Some(old), Some(mine)) if old != mine => rebase(key.0, &data, old, mine),
+            _ => data.clone(),
+        };
+        if self.saved.get(&key) != Some(&data) {
             // Undoing would bring back what the mouse no longer holds.
-            self.history.retain(|(p, _)| *p != profile);
+            self.history.retain(|e| e.key != key);
         }
-        self.edited.insert(profile, edited);
-        self.saved.insert(profile, table);
-        if self.writing > 0 {
-            self.writing -= 1;
-            if self.writing == 0 && self.changed().is_empty() {
-                self.history.clear();
-                self.status = "Saved and checked. The previous buttons are backed up.".into();
+        self.edited.insert(key, edited);
+        self.saved.insert(key, data);
+        self.follow();
+    }
+
+    fn edit(&mut self, key: Key, new: Vec<u8>) {
+        let Some(data) = self.edited.get_mut(&key) else {
+            return;
+        };
+        if *data != new {
+            let before = std::mem::replace(data, new);
+            if !self.sliding {
+                let page = self.page;
+                self.history.push(Edit { page, key, before });
             }
+            self.status.clear();
         }
-        self.follow_group();
     }
 
     fn assign(&mut self, action: Record) {
-        let slot = self.slot();
-        let Some(profile) = self.state.map(|s| s.profile) else {
-            return;
-        };
-        let Some(table) = self.edited.get_mut(&profile) else {
-            return;
-        };
-        if record(table, slot) != action {
-            let new = with_button(table, slot, action);
-            self.history.push((profile, std::mem::replace(table, new)));
-            self.status.clear();
+        if let (Some(state), Some(table)) = (self.state, self.table()) {
+            let new = with_button(table, self.slot(), action);
+            self.sliding = false;
+            self.edit((Block::Buttons, state.profile), new);
         }
+    }
+
+    fn change(&mut self, change: tuning::Change, sliding: bool) {
+        if let (Some(state), Some(Ok(mut tuning))) = (self.state, self.tuning()) {
+            let key = (Block::Settings, state.profile);
+            change.apply(&mut tuning);
+            // The first step of a movement is the one to go back to.
+            self.sliding &= sliding;
+            let moved = self.edited.get(&key).is_some_and(|d| d != tuning.bytes());
+            self.edit(key, tuning.bytes().to_vec());
+            self.sliding |= sliding && moved;
+        }
+    }
+
+    fn tune(&mut self, message: tuning::Message) -> Task<Message> {
+        match message {
+            tuning::Message::Set(change) => self.change(change, false),
+            tuning::Message::Slide(change) => self.change(change, true),
+            tuning::Message::Released => self.sliding = false,
+            tuning::Message::LiftOff(height) => {
+                self.sliding = false;
+                self.edit(LIFT_OFF, vec![height]);
+            }
+            tuning::Message::PickLight(light) => {
+                self.sliding = false;
+                self.picker.light = light;
+                self.follow();
+            }
+            tuning::Message::Picker(update) => {
+                let finished = matches!(update, ColorPickerUpdate::ActionFinished);
+                let (task, colour) = self.picker.update(update);
+                if let Some(rgb) = colour {
+                    self.change(tuning::Change::Light(self.picker.light, rgb), true);
+                }
+                if finished {
+                    self.sliding = false;
+                }
+                return task;
+            }
+        }
+        Task::none()
     }
 
     fn apply(&mut self) {
         let changed = self.changed();
         let broken = changed
             .iter()
-            .find(|p| !actions::has_left_click(&self.edited[p]));
-        if let Some(p) = broken {
+            .find(|key| key.0 == Block::Buttons && !actions::has_left_click(&self.edited[key]));
+        if let Some((_, p)) = broken {
             self.status = format!(
                 "Profile {} has no left click. Put it on a button before saving.",
                 p + 1
@@ -218,14 +295,35 @@ impl App {
             return;
         }
         self.status.clear();
+        self.sliding = false;
         self.writing = changed.len();
-        for profile in changed {
-            self.send(Command::WriteButtons {
-                profile,
-                old: self.saved[&profile].clone(),
-                new: self.edited[&profile].clone(),
+        for key in changed {
+            self.send(Command::Write {
+                block: key.0,
+                profile: key.1,
+                old: self.saved[&key].clone(),
+                new: self.edited[&key].clone(),
             });
         }
+    }
+}
+
+/// The changes from `old` to `mine`, on top of `now`.
+fn rebase(block: Block, now: &[u8], old: &[u8], mine: &[u8]) -> Vec<u8> {
+    match block {
+        Block::Buttons => {
+            let mut table = now.to_vec();
+            for slot in 0..SLOTS {
+                if record(mine, slot) != record(old, slot) {
+                    table = with_button(&table, slot, record(mine, slot));
+                }
+            }
+            table
+        }
+        // If they don't fit together, what the mouse holds wins.
+        Block::Settings => settings::merge(now, old, mine)
+            .map_or_else(|_| now.to_vec(), |merged| merged.bytes().to_vec()),
+        Block::LiftOff => mine.to_vec(),
     }
 }
 
@@ -254,6 +352,8 @@ impl cosmic::Application for App {
             saved: BTreeMap::new(),
             edited: BTreeMap::new(),
             history: Vec::new(),
+            sliding: false,
+            picker: tuning::Picker::new(None, [0; 3]),
             input: 9,
             shifted: false,
             group: Group::Mouse,
@@ -285,10 +385,13 @@ impl cosmic::Application for App {
                     self.macros.aim(self.slot());
                 }
                 self.page = page;
+                self.show_profile();
             }
+            Message::Tuning(message) => return self.tune(message),
             Message::Macros(message) => {
                 let profile = self.state.map_or(0, |s| s.profile);
-                let table = self.saved.get(&profile).map(Vec::as_slice);
+                let table = self.saved.get(&(Block::Buttons, profile));
+                let table = table.map(Vec::as_slice);
                 let command = match self.macros.update(message, profile, table) {
                     Some(macros::Request::Write { data, button }) => {
                         Command::WriteMacro { data, button }
@@ -303,19 +406,21 @@ impl cosmic::Application for App {
             Message::Profile(profile) => self.send(Command::Switch(profile)),
             Message::Input(input) => {
                 self.input = input;
-                self.follow_group();
+                self.follow();
             }
             Message::Layer(shifted) => {
                 self.shifted = shifted;
-                self.follow_group();
+                self.follow();
             }
             Message::Group(group) => self.group = group,
             Message::Assign(action) => self.assign(action),
             Message::Undo => {
-                if let Some((profile, table)) = self.history.pop() {
-                    self.edited.insert(profile, table);
+                if let Some(edit) = self.history.pop() {
+                    self.edited.insert(edit.key, edit.before);
+                    self.sliding = false;
+                    self.page = edit.page;
                     self.status.clear();
-                    self.follow_group();
+                    self.follow();
                 }
             }
             Message::Apply => self.apply(),
@@ -349,7 +454,12 @@ impl cosmic::Application for App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let pages = [("Buttons", Page::Buttons), ("Macros", Page::Macros)];
+        let pages = [
+            ("Buttons", Page::Buttons),
+            ("Macros", Page::Macros),
+            ("Sensor", Page::Sensor),
+            ("Lights", Page::Lights),
+        ];
         let pages = pages.into_iter().map(|(name, page)| {
             choice(name, page == self.page, Message::Page(page))
                 .width(Length::Fill)
@@ -362,11 +472,12 @@ impl cosmic::Application for App {
             Page::Buttons => self.buttons_view(),
             Page::Macros => {
                 let profile = self.state.map_or(0, |s| s.profile);
-                let table = self.state.and_then(|s| self.saved.get(&s.profile));
+                let table = self.saved.get(&(Block::Buttons, profile));
                 self.macros
                     .view(profile, table.map(Vec::as_slice), self.busy())
                     .map(Message::Macros)
             }
+            Page::Sensor | Page::Lights => self.tuning_view(),
         };
         widget::row::with_children(vec![pages.into(), content])
             .spacing(16)
@@ -381,10 +492,36 @@ impl App {
     }
 
     fn buttons_view(&self) -> Element<'_, Message> {
-        let message = match (self.table(), self.state) {
-            (Some(table), _) => return self.buttons_page(table),
-            (None, _) if !self.status.is_empty() => &self.status,
-            _ => "Reading the mouse...",
+        match self.table() {
+            Some(table) => self.buttons_page(table),
+            None => self.waiting(None),
+        }
+    }
+
+    fn tuning_view(&self) -> Element<'_, Message> {
+        let tuning = match self.tuning() {
+            Some(Ok(tuning)) => tuning,
+            Some(Err(e)) => {
+                return self.waiting(Some(format!("Can't show these settings: {e:#}.")));
+            }
+            None => return self.waiting(None),
+        };
+        let lift_off = self.edited.get(&LIFT_OFF).and_then(|d| d.first().copied());
+        let content = match self.page {
+            Page::Lights => tuning::lights(&tuning, &self.picker),
+            _ => tuning::sensor(&tuning, lift_off),
+        };
+        widget::column::with_children(vec![content.map(Message::Tuning), self.save_bar()])
+            .spacing(12)
+            .into()
+    }
+
+    /// Fills a page that has nothing to show yet.
+    fn waiting(&self, problem: Option<String>) -> Element<'_, Message> {
+        let message = match problem {
+            Some(problem) => problem,
+            None if !self.status.is_empty() => self.status.clone(),
+            None => "Reading the mouse...".into(),
         };
         widget::container(text::body(message))
             .center(Length::Fill)
@@ -517,11 +654,7 @@ impl App {
         } else if changed.is_empty() {
             "Everything is saved on the mouse.".into()
         } else {
-            let list: Vec<_> = changed.iter().map(|p| (p + 1).to_string()).collect();
-            format!(
-                "Not on the mouse yet: changes in profile {}.",
-                list.join(", ")
-            )
+            format!("Not on the mouse yet: changes in {}.", places(&changed))
         };
         let idle = !self.busy();
         let undo = (idle && !self.history.is_empty()).then_some(Message::Undo);
@@ -536,6 +669,24 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center)
         .into()
+    }
+}
+
+/// Where the changes are, such as "profile 1, profile 3 and lift-off distance".
+fn places(changed: &[Key]) -> String {
+    let mut names: Vec<String> = changed
+        .iter()
+        .map(|&(block, profile)| match block {
+            Block::LiftOff => "the lift-off distance".into(),
+            _ => format!("profile {}", profile + 1),
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    match names.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
     }
 }
 
@@ -563,4 +714,99 @@ fn choice<'a, M: Clone + 'static>(
         .class(class(on))
         .padding([6, 12])
         .on_press(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kone_tool::settings::RATES;
+    use tuning::{Change, Message as M};
+
+    fn app() -> App {
+        let (mut app, _) = <App as cosmic::Application>::init(Core::default(), ());
+        app.page = Page::Sensor;
+        app.mouse(Update::State(State {
+            profile: 4,
+            enabled: 5,
+            battery: None,
+        }));
+        app.mouse(Update::Data(Block::Settings, 4, real()));
+        app.mouse(Update::Data(Block::LiftOff, 0, vec![0]));
+        app
+    }
+
+    fn real() -> Vec<u8> {
+        let hex = "064e0400001f0190012003b0044006800c90012003b0044006800c0000030106ff05ff0001ff00ff0002fff6ff3903fff6ff3904fff6ff3905fff6ff3906fff6ff3907000000000164f6ff39871b";
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn undo(app: &mut App) {
+        let _ = cosmic::Application::update(app, Message::Undo);
+    }
+
+    fn dpi(app: &App, stage: usize) -> u16 {
+        app.tuning().unwrap().unwrap().dpi(stage)
+    }
+
+    #[test]
+    fn undoes_a_slider_movement_in_one_step() {
+        let mut app = app();
+        for v in [500, 900, 1300] {
+            let _ = app.tune(M::Slide(Change::Dpi(0, v)));
+        }
+        let _ = app.tune(M::Released);
+        let _ = app.tune(M::Slide(Change::Dpi(0, 2000)));
+        let _ = app.tune(M::Released);
+        assert_eq!((dpi(&app, 0), app.history.len()), (2000, 2));
+        app.page = Page::Buttons;
+        undo(&mut app);
+        assert_eq!((dpi(&app, 0), app.page), (1300, Page::Sensor));
+        undo(&mut app);
+        assert!(app.changed().is_empty());
+    }
+
+    #[test]
+    fn says_what_is_not_saved_until_it_is_written() {
+        let mut app = app();
+        let _ = app.tune(M::Set(Change::Rate(0)));
+        let _ = app.tune(M::LiftOff(1));
+        assert_eq!(
+            places(&app.changed()),
+            "profile 5 and the lift-off distance"
+        );
+        app.apply();
+        assert_eq!(app.writing, 2);
+        let new = app.edited[&(Block::Settings, 4)].clone();
+        app.mouse(Update::Written(Block::Settings, 4, new));
+        assert!(app.status.is_empty());
+        app.mouse(Update::Written(Block::LiftOff, 0, vec![1]));
+        assert!(app.changed().is_empty() && app.history.is_empty());
+        assert!(app.status.starts_with("Saved"));
+    }
+
+    #[test]
+    fn keeps_edits_when_the_mouse_changes_its_stage() {
+        let mut app = app();
+        let _ = app.tune(M::Set(Change::Rate(0)));
+        let mut now = Tuning::new(real()).unwrap();
+        now.select_stage(3);
+        app.mouse(Update::Data(Block::Settings, 4, now.bytes().to_vec()));
+        let shown = app.tuning().unwrap().unwrap();
+        assert_eq!((shown.stage(), RATES[shown.rate()]), (3, 125));
+    }
+
+    #[test]
+    fn colours_one_light_or_all() {
+        let mut app = app();
+        let input = |s: &str| M::Picker(ColorPickerUpdate::Input(s.into()));
+        let _ = app.tune(input("#010203"));
+        let _ = app.tune(M::PickLight(Some(2)));
+        let _ = app.tune(input("#ff0000"));
+        let s = app.tuning().unwrap().unwrap();
+        assert_eq!((s.light(0), s.light(2)), ([1, 2, 3], [255, 0, 0]));
+        assert_eq!(app.history.len(), 2);
+    }
 }

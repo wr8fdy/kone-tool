@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::settings::Settings;
+
 pub const REPORT_ID: u8 = 0x06;
 pub const REPORT_LEN: usize = 30;
 const PAYLOAD_LEN: usize = 25;
@@ -253,32 +255,73 @@ impl<T: Transport> Mouse<T> {
         );
         check_block(table, 0x07, profile).context("new button table")?;
         let before = self.buttons(profile)?;
+        self.replace(CMD_BUTTONS, profile, table, &before)?;
+        Ok(before)
+    }
 
+    /// Replaces the sensor and lighting settings of one profile, with the same
+    /// care as `write_buttons`.
+    pub fn write_settings(&mut self, profile: u8, new: &Settings) -> Result<Vec<u8>> {
+        ensure!(profile < PROFILES, "no profile {profile}");
+        check_block(new.bytes(), 0x06, profile).context("new settings")?;
+        let before = self.settings(profile)?;
+        self.replace(CMD_SETTINGS, profile, new.bytes(), &before)?;
+        Ok(before)
+    }
+
+    fn replace(&mut self, command: u8, profile: u8, new: &[u8], before: &[u8]) -> Result<()> {
         self.open_session()?;
-        let Err(error) = self.try_write_buttons(profile, table) else {
-            return Ok(before);
+        let Err(error) = self.try_replace(command, profile, new) else {
+            return Ok(());
         };
         for _ in 0..ATTEMPTS {
-            if self.try_write_buttons(profile, &before).is_ok() {
-                return Err(error.context("write failed; the previous buttons were restored"));
+            if self.try_replace(command, profile, before).is_ok() {
+                return Err(error.context("write failed; the previous values were restored"));
             }
         }
         Err(error.context(
-            "write failed AND the previous buttons could not be restored; \
-             use restore-buttons with a backup",
+            "write failed AND the previous values could not be restored; \
+             use restore-buttons or restore-settings with the backup",
         ))
     }
 
-    fn try_write_buttons(&mut self, profile: u8, table: &[u8]) -> Result<()> {
-        for (i, chunk) in (0u8..).zip(table.chunks(PAYLOAD_LEN)) {
-            self.write_step(CMD_BUTTONS, &[i, profile])?;
-            self.write_step(CMD_BUTTONS, chunk)
+    fn try_replace(&mut self, command: u8, profile: u8, data: &[u8]) -> Result<()> {
+        for (i, chunk) in (0u8..).zip(data.chunks(PAYLOAD_LEN)) {
+            self.write_step(command, &[i, profile])?;
+            self.write_step(command, chunk)
                 .with_context(|| format!("writing chunk {i}"))?;
         }
         self.transport.wait(DELAY);
         ensure!(
-            self.buttons(profile)? == table,
+            self.block(command, profile, data.len())? == data,
             "the mouse returned different data than was written"
+        );
+        Ok(())
+    }
+
+    /// The height at which the sensor stops tracking, for all profiles: 0 for
+    /// 1 mm, 1 for 2 mm, 2 for a calibrated surface.
+    pub fn lift_off(&mut self) -> Result<u8> {
+        let state = self.read(Direct::LiftOff)?;
+        state.first().copied().context("empty lift-off setting")
+    }
+
+    /// Calibration uses the same command, so only the two heights are allowed.
+    pub fn set_lift_off(&mut self, height: u8) -> Result<()> {
+        ensure!(height < 2, "no lift-off height {height}");
+        let state = self.read(Direct::LiftOff)?;
+        ensure!(
+            state.len() >= 2 && state[1] != 0xff,
+            "the mouse is being calibrated"
+        );
+        if state[0] == height {
+            return Ok(());
+        }
+        self.open_session()?;
+        self.write_step(Direct::LiftOff as u8, &[height, 0])?;
+        ensure!(
+            self.lift_off()? == height,
+            "the mouse did not keep the lift-off height"
         );
         Ok(())
     }
@@ -384,7 +427,7 @@ impl<T: Transport> Drop for Mouse<T> {
     }
 }
 
-fn check_block(data: &[u8], marker: u8, profile: u8) -> Result<()> {
+pub(crate) fn check_block(data: &[u8], marker: u8, profile: u8) -> Result<()> {
     ensure!(
         data[..3] == [marker, data.len() as u8, profile],
         "unexpected header {:02x?}",
@@ -424,6 +467,13 @@ pub mod tests {
         with_checksum(d)
     }
 
+    fn settings(profile: u8) -> Settings {
+        let mut d = crate::settings::tests::real();
+        d[2] = profile;
+        set_checksum(&mut d);
+        Settings::new(d).unwrap()
+    }
+
     /// Answers like the documented mouse and records what it was sent.
     #[derive(Default)]
     pub struct Fake {
@@ -434,7 +484,9 @@ pub mod tests {
         session: bool,
         selected: Vec<u8>,
         answer: Report,
-        buttons: std::collections::HashMap<u8, Vec<u8>>,
+        /// By command and profile.
+        blocks: std::collections::HashMap<(u8, u8), Vec<u8>>,
+        lift_off: u8,
         /// Damage this many data chunks.
         corrupt: usize,
         /// Answer writes with "not confirmed" this many times.
@@ -457,7 +509,12 @@ pub mod tests {
                     assert_eq!(payload[1], PROFILES);
                     self.active = Some(payload[0]);
                     self.writes += 1;
-                } else if payload.len() > 3 {
+                } else if r[2] == Direct::LiftOff as u8 {
+                    assert!(self.session, "write outside a session");
+                    assert_eq!(payload[1], 0, "would touch the calibration");
+                    self.lift_off = payload[0];
+                    self.writes += 1;
+                } else if payload.len() > if r[2] == CMD_MACRO { 3 } else { 2 } {
                     assert!(self.session, "write outside a session");
                     if r[2] == CMD_MACRO {
                         let at = usize::from(self.selected[0]) * PAYLOAD_LEN;
@@ -469,12 +526,13 @@ pub mod tests {
                         }
                         return Ok(());
                     }
-                    assert_eq!(r[2], CMD_BUTTONS, "unexpected write");
                     let (chunk, profile) = (self.selected[0] as usize, self.selected[1]);
-                    let table = self
-                        .buttons
-                        .entry(profile)
-                        .or_insert_with(|| empty_buttons(profile));
+                    let empty = match r[2] {
+                        CMD_BUTTONS => empty_buttons(profile),
+                        CMD_SETTINGS => settings(profile).bytes().to_vec(),
+                        other => panic!("unexpected write {other:#x}"),
+                    };
+                    let table = self.blocks.entry((r[2], profile)).or_insert(empty);
                     let at = chunk * PAYLOAD_LEN;
                     table[at..at + payload.len()].copy_from_slice(&payload);
                     self.writes += 1;
@@ -487,21 +545,15 @@ pub mod tests {
                 }
                 return Ok(());
             }
-            let block = |marker: u8, len: usize, profile: u8| {
-                let mut d = vec![0; len];
-                d[..3].copy_from_slice(&[marker, len as u8, profile]);
-                with_checksum(d)
-            };
             let data: Vec<u8> = match r[2] {
                 CMD_SETTINGS | CMD_BUTTONS | CMD_MACRO => {
                     let (chunk, profile) = (self.selected[0] as usize, self.selected[1]);
+                    let written = self.blocks.get(&(r[2], profile)).cloned();
                     let all = match r[2] {
-                        CMD_SETTINGS => block(6, SETTINGS_LEN, profile),
-                        CMD_BUTTONS => self
-                            .buttons
-                            .get(&profile)
-                            .cloned()
-                            .unwrap_or_else(|| empty_buttons(profile)),
+                        CMD_SETTINGS => {
+                            written.unwrap_or_else(|| settings(profile).bytes().to_vec())
+                        }
+                        CMD_BUTTONS => written.unwrap_or_else(|| empty_buttons(profile)),
                         _ if !self.macro_buffer.is_empty() => self.macro_buffer.clone(),
                         _ if self.selected[2] == 3 => (0..MACRO_LEN).map(|i| i as u8 | 1).collect(),
                         _ => [&[0xaa, 0x55][..], &[0; MACRO_LEN - 2]].concat(),
@@ -509,6 +561,7 @@ pub mod tests {
                     all.chunks(PAYLOAD_LEN).nth(chunk).unwrap().to_vec()
                 }
                 0x45 => vec![self.active.unwrap_or(2), PROFILES],
+                0x4f => vec![self.lift_off, 0, 0],
                 _ if self.refuse > 0 && self.writes > 0 => {
                     self.refuse -= 1;
                     vec![0; 17]
@@ -580,6 +633,40 @@ pub mod tests {
             assert!(format!("{error:#}").contains("were restored"), "{error:#}");
             assert_eq!(m.buttons(4).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn writes_settings_or_rolls_them_back() {
+        let mut m = Mouse::connect(Fake::default()).unwrap();
+        let mut new = settings(4);
+        new.set_rate(1);
+        new.set_light(5, [1, 2, 3]);
+        assert_eq!(m.write_settings(4, &new).unwrap(), settings(4).bytes());
+        assert_eq!(m.settings(4).unwrap(), new.bytes());
+        assert_eq!(m.settings(3).unwrap(), settings(3).bytes());
+        assert!(m.write_settings(3, &new).is_err(), "of another profile");
+
+        let mut m = Mouse::connect(Fake {
+            corrupt: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let error = m.write_settings(4, &new).unwrap_err();
+        assert!(format!("{error:#}").contains("were restored"), "{error:#}");
+        assert_eq!(m.settings(4).unwrap(), settings(4).bytes());
+    }
+
+    #[test]
+    fn sets_the_lift_off_height_only() {
+        let mut m = Mouse::connect(Fake::default()).unwrap();
+        m.set_lift_off(0).unwrap();
+        assert_eq!(m.transport.writes, 0, "already set");
+        m.set_lift_off(1).unwrap();
+        assert_eq!(m.lift_off().unwrap(), 1);
+        for calibration in [2, 0xff] {
+            assert!(m.set_lift_off(calibration).is_err());
+        }
+        assert_eq!(m.transport.writes, 1);
     }
 
     #[test]
