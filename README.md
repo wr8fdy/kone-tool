@@ -85,8 +85,12 @@ click.
 
 Macros are kept in `~/.local/share/kone-tool/macros/`, because the mouse can't
 list the ones it holds. The files are the same as for `write-macro`; `.bin`
-records read from a mouse work too, but can't be edited. Writing one to a button
-replaces the macro stored there, and the mouse can't give the old one back.
+records read from a mouse work too, but can't be edited. To save one from the
+mouse, start it with its button and press "Save from mouse".
+
+The mouse doesn't tell which macro a button holds either. The window remembers
+it for macros it has written or saved, and shows "name unknown" for others. If
+another program replaces a macro, save it again to correct the name.
 
 Later ideas are in [docs/IDEAS.md](docs/IDEAS.md).
 

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 
 use crate::actions::{Record, has_left_click};
 use crate::backup;
-use crate::decode::record;
+use crate::decode::{Macro, record};
 use crate::hid::{self, Events, HidRaw};
 use crate::protocol::{Direct, Mouse, with_button};
 
@@ -34,6 +34,8 @@ pub enum Command {
         data: Vec<u8>,
         button: Record,
     },
+    /// Reads the macro that was started last; the mouse gives no other.
+    ReadMacro,
     /// Compares the last started macro with this one.
     CheckMacro(Vec<u8>),
 }
@@ -49,6 +51,7 @@ pub enum Update {
     Buttons(u8, Vec<u8>),
     MacroWritten,
     MacroChecked(bool),
+    MacroRead(Vec<u8>),
     /// The mouse is there, but the last request failed.
     Failed(String),
     Unplugged,
@@ -153,6 +156,20 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
                 send(Update::Buttons(profile, new));
             }
             return Ok(Update::MacroWritten);
+        }
+        Command::ReadMacro => {
+            // The place asked for makes no difference, and the record names its own.
+            let data = mouse.macro_slot(0, 0)?;
+            ensure!(
+                mouse.macro_matches(0, 0, &data)?,
+                "another macro was started meanwhile; try again"
+            );
+            let lost = Macro::decode(&data).is_ok_and(|m| m.header_lost);
+            ensure!(
+                !lost,
+                "start the macro with its button first, then try again"
+            );
+            return Ok(Update::MacroRead(data));
         }
         Command::CheckMacro(data) => {
             ensure!(data.len() > 4, "not a macro");

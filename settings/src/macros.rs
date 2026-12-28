@@ -11,7 +11,7 @@ use cosmic::{Element, theme};
 use crate::{accent, choice};
 use kone_tool::actions::{self, Record};
 use kone_tool::decode::{self, EVENTS_LEN, Macro, Playback, macro_trigger, record};
-use kone_tool::library::{Content, Library};
+use kone_tool::library::{self, Content, Library, OnMouse};
 use kone_tool::timers::{MacroFile, Play, Random, Step, Timer, timers_from_text};
 
 /// Buttons that may hold a macro. Without the plain clicks and scrolling, which
@@ -179,6 +179,8 @@ impl Draft {
 pub enum Message {
     Pick(usize),
     New,
+    /// Save the macro that was started last.
+    Read,
     Say(String),
     Build,
     Name(String),
@@ -210,6 +212,7 @@ pub enum Message {
 pub enum Request {
     Write { data: Vec<u8>, button: Record },
     Check(Vec<u8>),
+    Read,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +223,7 @@ enum Question {
 
 pub struct Page {
     library: Option<Library>,
+    on_mouse: Option<OnMouse>,
     picked: usize,
     /// Unsaved edits, by file.
     drafts: BTreeMap<PathBuf, Draft>,
@@ -245,6 +249,7 @@ impl Page {
         }
         Self {
             library: library.ok(),
+            on_mouse: OnMouse::default_dir().ok().map(OnMouse::open),
             picked: 0,
             drafts: BTreeMap::new(),
             say: String::new(),
@@ -254,6 +259,17 @@ impl Page {
             question: None,
             status,
         }
+    }
+
+    /// What a button does, with the name of its macro where it is known.
+    pub fn describe(&self, profile: u8, slot: u8, action: Record) -> String {
+        if action[3] != actions::MACRO_TOGGLE[3] {
+            return actions::describe(action);
+        }
+        self.on_mouse
+            .as_ref()
+            .and_then(|m| m.name(profile, slot))
+            .map_or_else(|| "Macro, name unknown".into(), |n| format!("Macro: {n}"))
     }
 
     /// Preselects the button that was selected on the buttons page.
@@ -366,6 +382,13 @@ impl Page {
             .encode(profile, TARGETS[self.target])
             .map_err(anyhow::Error::msg)?;
         self.save()?;
+        let slot = TARGETS[self.target];
+        if let Some(on_mouse) = &mut self.on_mouse {
+            if let (Some(old), Some(library)) = (on_mouse.get(profile, slot), &mut self.library) {
+                library.add_record(old)?;
+            }
+            on_mouse.forget(profile, slot)?;
+        }
         self.written = Some((data.clone(), play));
         Ok(Request::Write {
             data,
@@ -375,6 +398,10 @@ impl Page {
 
     pub fn written(&mut self) {
         if let Some((data, play)) = &self.written {
+            // Only a name would be missing.
+            if let Some(on_mouse) = &mut self.on_mouse {
+                let _ = on_mouse.set(data);
+            }
             let place = place(data[3], data[4]);
             let run = match play {
                 Play::Toggle => format!("Press {place} to start it and again to stop it"),
@@ -397,6 +424,24 @@ impl Page {
                 "The mouse shows only the macro that was started last, and that isn't this one. Start {place}, then check again."
             )
         };
+    }
+
+    pub fn read(&mut self, data: &[u8]) {
+        self.status = self.keep(data).unwrap_or_else(|e| format!("Failed: {e:#}"));
+    }
+
+    fn keep(&mut self, data: &[u8]) -> Result<String> {
+        let library = self.library.as_mut().context("no macro library")?;
+        self.picked = library.add_record(data)?;
+        let (profile, slot) = library::place(data).context("it belongs to no button")?;
+        if let Some(on_mouse) = &mut self.on_mouse {
+            on_mouse.set(data)?;
+        }
+        let name = library.entries[self.picked].content.name();
+        Ok(format!(
+            "Saved \"{name}\" from {} on this PC.",
+            place(profile, slot)
+        ))
     }
 
     /// `table` holds the buttons of the active `profile`.
@@ -428,6 +473,7 @@ impl Page {
                 self.status.clear();
                 self.add()?;
             }
+            Message::Read => return Ok(Some(Request::Read)),
             Message::Say(text) => self.say = text,
             Message::Build => {
                 let timers = timers_from_text(&self.say)?;
@@ -528,8 +574,15 @@ impl Page {
                     "Replace the macro on {}?",
                     place(profile, TARGETS[self.target])
                 ),
-                "The mouse can't give the old macro back. Keep a copy first if you still need it."
-                    .to_string(),
+                self.on_mouse
+                    .as_ref()
+                    .and_then(|m| m.name(profile, TARGETS[self.target]))
+                    .map_or_else(
+                        || {
+                            "It isn't saved on this PC, and the mouse can't give it back. To keep it, cancel, start it on the mouse and press Save from mouse.".to_string()
+                        },
+                        |n| format!("It holds \"{n}\", which stays saved on this PC."),
+                    ),
                 "Replace",
             ),
         };
@@ -553,12 +606,26 @@ impl Page {
         if let Some(library) = &self.library {
             for (i, e) in library.entries.iter().enumerate() {
                 let draft = self.drafts.get(&e.path);
-                let name = draft.map_or_else(|| e.content.name(), |d| format!("{} *", d.name));
+                let mut name = draft.map_or_else(|| e.content.name(), |d| format!("{} *", d.name));
+                if let Content::Record(data) = &e.content
+                    && let Some((p, slot)) = library::place(data)
+                    && library
+                        .entries
+                        .iter()
+                        .any(|o| o.path != e.path && o.content.name() == name)
+                {
+                    name = format!("{name} (profile {}, {})", p + 1, decode::slot_name(slot));
+                }
                 names.push(choice(name, i == self.picked, Message::Pick(i)).into());
             }
             names.push(
                 widget::button::text("+ New macro")
                     .on_press(Message::New)
+                    .into(),
+            );
+            names.push(
+                widget::button::text("Save from mouse")
+                    .on_press_maybe((!busy && table.is_some()).then_some(Message::Read))
                     .into(),
             );
         }
@@ -694,9 +761,11 @@ impl Page {
         valid: bool,
     ) -> Element<'a, Message> {
         let status = if busy {
-            "Working with the mouse. Writing a macro takes about 15 seconds; don't unplug it."
+            "Working with the mouse. This takes up to 15 seconds; don't unplug it."
         } else if self.unsaved() && self.status.is_empty() {
             "This macro has changes that aren't saved."
+        } else if self.status.is_empty() {
+            "To save a macro from the mouse, start it with its button, then press Save from mouse."
         } else {
             &self.status
         };
@@ -704,7 +773,11 @@ impl Page {
         let targets: Vec<String> = TARGETS
             .iter()
             .map(|&slot| match table.map(|t| record(t, slot)) {
-                Some(now) => format!("{} - {}", decode::slot_name(slot), actions::describe(now)),
+                Some(now) => format!(
+                    "{} - {}",
+                    decode::slot_name(slot),
+                    self.describe(profile, slot, now)
+                ),
                 None => decode::slot_name(slot),
             })
             .collect();
@@ -949,7 +1022,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kone-page-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Page {
-            library: Some(Library::open(dir).unwrap()),
+            library: Some(Library::open(dir.join("macros")).unwrap()),
+            on_mouse: Some(OnMouse::open(dir.join("on-mouse"))),
             picked: 0,
             drafts: BTreeMap::new(),
             say: String::new(),
@@ -1022,6 +1096,16 @@ mod tests {
             (&data[77..81], button),
             (&[0, 0, 1, 0][..], actions::MACRO_ONCE)
         );
+
+        // The name shows up once the write is confirmed, and reading adds nothing.
+        let action = button;
+        assert_eq!(p.describe(2, TARGETS[0], action), "Macro, name unknown");
+        p.written();
+        assert_eq!(p.describe(2, TARGETS[0], action), "Macro: New macro 1");
+        let known = p.library.as_ref().unwrap().entries.len();
+        p.read(&data);
+        assert!(p.status.starts_with("Saved"), "{}", p.status);
+        assert_eq!(p.library.as_ref().unwrap().entries.len(), known);
 
         send(&mut p, Message::Time(0, "abc".into()), &table);
         assert_eq!(send(&mut p, Message::Write, &table), None);

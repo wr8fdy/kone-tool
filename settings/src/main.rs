@@ -133,6 +133,10 @@ impl App {
                 self.macro_busy = false;
                 self.macros.written();
             }
+            Update::MacroRead(data) => {
+                self.macro_busy = false;
+                self.macros.read(&data);
+            }
             Update::MacroChecked(same) => {
                 self.macro_busy = false;
                 self.macros.checked(same);
@@ -289,6 +293,7 @@ impl cosmic::Application for App {
                     Some(macros::Request::Write { data, button }) => {
                         Command::WriteMacro { data, button }
                     }
+                    Some(macros::Request::Read) => Command::ReadMacro,
                     Some(macros::Request::Check(data)) => Command::CheckMacro(data),
                     None => return Task::none(),
                 };
@@ -423,8 +428,10 @@ impl App {
 
     fn labels<'a>(&'a self, spots: &'static [Spot], table: &[u8]) -> Element<'a, Message> {
         let base = self.slot() - self.input;
+        let profile = self.state.map_or(0, |s| s.profile);
         let labels = spots.iter().map(|s| {
-            let action = actions::describe(record(table, base + s.slot));
+            let slot = base + s.slot;
+            let action = self.macros.describe(profile, slot, record(table, slot));
             let content = widget::column::with_children(vec![
                 text::caption(s.name).into(),
                 text::body(action).into(),
@@ -444,6 +451,8 @@ impl App {
 
     fn choices<'a>(&'a self, table: &[u8]) -> Element<'a, Message> {
         let now = record(table, self.slot());
+        let profile = self.state.map_or(0, |s| s.profile);
+        let name_now = self.macros.describe(profile, self.slot(), now);
         let name = drawing::LEFT
             .iter()
             .chain(&drawing::RIGHT)
@@ -488,7 +497,7 @@ impl App {
         }
         widget::column::with_children(vec![
             text::title4(name).into(),
-            text::body(format!("{layer}: {}", actions::describe(now))).into(),
+            text::body(format!("{layer}: {name_now}")).into(),
             groups.into(),
             widget::scrollable(list).height(Length::Fill).into(),
         ])
