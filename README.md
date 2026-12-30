@@ -1,15 +1,15 @@
 # kone-tool
 
-Sets up a ROCCAT Kone XP Air on Linux: buttons, macros, sensor, lights, profiles
-and backups. There is a settings window and a panel applet for the COSMIC
+Sets up a ROCCAT Kone XP Air on Linux: buttons, macros, sensor, lights, profiles,
+backups, and the lights of its charging dock. There is a settings window and a panel applet for the COSMIC
 desktop, a command-line tool, and a library for other interfaces.
 Not affiliated with ROCCAT or Turtle Beach. No warranty; use at your own risk.
 
 ![The buttons page of the settings window](docs/images/buttons.png)
 
-| Macros | Lights | Sensor |
-| --- | --- | --- |
-| ![Macros page](docs/images/macros.png) | ![Lights page](docs/images/lights.png) | ![Sensor page](docs/images/sensor.png) |
+| Macros | Lights | Sensor | Dock |
+| --- | --- | --- | --- |
+| ![Macros page](docs/images/macros.png) | ![Lights page](docs/images/lights.png) | ![Sensor page](docs/images/sensor.png) | ![Dock page](docs/images/dock.png) |
 
 Only the applet, the settings window and `profile`, `auto`, `write-macro`,
 `bind`, `restore-buttons` and `restore-settings` change anything saved in the
