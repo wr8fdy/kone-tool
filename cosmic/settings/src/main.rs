@@ -2,18 +2,21 @@
 //! is how it looks.
 
 mod backup;
+mod dock;
 mod keys;
 mod macros;
 mod profile;
 mod tuning;
 
 use cosmic::app::{Core, Settings, Task};
+use cosmic::iced::widget::responsive;
 use cosmic::iced::{Alignment, Length, Size, Subscription};
 use cosmic::widget::color_picker::ColorPickerUpdate;
-use cosmic::widget::{self, svg, text, text_editor};
+use cosmic::widget::{self, icon, nav_bar, svg, text, text_editor};
 use cosmic::{ApplicationExt, Element, executor, theme};
 
 use kone::actions::{self, Group};
+use kone::app::dock::{Change as DockChange, Message as DockDo};
 use kone::app::drawing::{self, Spot};
 use kone::app::tuning::{Change, Message as Tune};
 use kone::app::{Message as M, Page, Session, Work};
@@ -21,14 +24,33 @@ use kone::decode::record;
 use kone::link;
 
 fn main() -> cosmic::iced::Result {
-    let settings = Settings::default().size(Size::new(1260.0, 760.0));
+    let settings = Settings::default().size(Size::new(1420.0, 760.0));
     cosmic::app::run::<App>(settings, ())
 }
 
+/// Widths on the buttons page.
+const LABEL: f32 = 190.0;
+const LABEL_GAP: f32 = 12.0;
+const CHOICES: f32 = 300.0;
+const GAP: f32 = 24.0;
+
+/// The sidebar, with icons from the desktop's theme.
+const PAGES: [(&str, &str, Page); 7] = [
+    ("Profile", "system-users-symbolic", Page::Profile),
+    ("Buttons", "input-mouse-symbolic", Page::Buttons),
+    ("Macros", "media-playlist-repeat-symbolic", Page::Macros),
+    ("Sensor", "zoom-fit-best-symbolic", Page::Sensor),
+    ("Lights", "display-brightness-symbolic", Page::Lights),
+    ("Dock", "preferences-power-and-battery-symbolic", Page::Dock),
+    ("Backup", "document-save-symbolic", Page::Backup),
+];
+
 struct App {
     core: Core,
+    nav: nav_bar::Model,
     session: Session,
     picker: tuning::Picker,
+    dock_picker: tuning::Picker,
     /// Shows the text that `session` holds for the macro.
     editor: text_editor::Content<cosmic::Renderer>,
 }
@@ -38,6 +60,7 @@ enum Message {
     Do(M),
     PickLight(Option<usize>),
     Picker(ColorPickerUpdate),
+    Dock(dock::Message),
     Type(text_editor::Action),
 }
 use Message::Do;
@@ -59,8 +82,21 @@ impl App {
 
     /// Brings the widgets with a state of their own in line with the session.
     fn follow(&mut self) {
+        // Undo and "Open macros" change the page too.
+        let page = self.session.page;
+        let item = self
+            .nav
+            .iter()
+            .find(|&id| self.nav.data::<Page>(id) == Some(&page));
+        if let Some(item) = item {
+            self.nav.activate(item);
+        }
         if let Some(Ok(tuning)) = self.session.tuning() {
             self.picker.follow(&tuning);
+        }
+        if let Some(lights) = self.session.dock.lights() {
+            let light = self.dock_picker.light.unwrap_or(0);
+            self.dock_picker.show(lights.light(light));
         }
         let script = self.session.macros.script.as_ref();
         let text = script.map_or("", |s| s.text.as_str());
@@ -89,10 +125,21 @@ impl cosmic::Application for App {
     }
 
     fn init(core: Core, (): ()) -> (Self, Task<Message>) {
+        let nav = PAGES
+            .iter()
+            .fold(nav_bar::Model::builder(), |nav, &(name, image, page)| {
+                nav.insert(|item| {
+                    item.text(name)
+                        .icon(icon::from_name(image).size(16).icon())
+                        .data(page)
+                })
+            });
         let mut app = Self {
             core,
+            nav: nav.build(),
             session: Session::open(),
             picker: tuning::Picker::new(None, [0; 3]),
+            dock_picker: tuning::Picker::new(None, [0; 3]),
             editor: text_editor::Content::new(),
         };
         app.set_header_title("Kone XP Air".into());
@@ -100,7 +147,19 @@ impl cosmic::Application for App {
             Some(id) => app.set_window_title("Kone XP Air".into(), id),
             None => Task::none(),
         };
+        app.follow();
         (app, title)
+    }
+
+    fn nav_model(&self) -> Option<&nav_bar::Model> {
+        Some(&self.nav)
+    }
+
+    fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Message> {
+        match self.nav.data::<Page>(id) {
+            Some(&page) => self.update(Do(M::Page(page))),
+            None => Task::none(),
+        }
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -134,6 +193,23 @@ impl cosmic::Application for App {
                 }
                 if finished {
                     self.tune(Tune::Released);
+                }
+            }
+            Message::Dock(dock::Message::Do(message)) => self.session.update(M::Dock(message)),
+            Message::Dock(dock::Message::PickLight(light)) => {
+                self.session.update(M::Dock(DockDo::Released));
+                self.dock_picker.light = light;
+            }
+            Message::Dock(dock::Message::Picker(update)) => {
+                let finished = matches!(update, ColorPickerUpdate::ActionFinished);
+                let (picking, colour) = self.dock_picker.update(update);
+                task = picking;
+                if let Some(rgb) = colour {
+                    let change = DockChange::Light(self.dock_picker.light, rgb);
+                    self.session.update(M::Dock(DockDo::Slide(change)));
+                }
+                if finished {
+                    self.session.update(M::Dock(DockDo::Released));
                 }
             }
             Message::Type(action) => {
@@ -184,22 +260,6 @@ impl cosmic::Application for App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let pages = [
-            ("Profile", Page::Profile),
-            ("Buttons", Page::Buttons),
-            ("Macros", Page::Macros),
-            ("Sensor", Page::Sensor),
-            ("Lights", Page::Lights),
-            ("Backup", Page::Backup),
-        ];
-        let pages = pages.into_iter().map(|(name, page)| {
-            choice(name, page == self.session.page, Do(M::Page(page)))
-                .width(Length::Fill)
-                .into()
-        });
-        let pages = widget::column::with_children(pages.collect::<Vec<_>>())
-            .spacing(6)
-            .width(Length::Fixed(120.0));
         let content = match self.session.page {
             Page::Profile => match self.session.state {
                 Some(state) => profile::view(
@@ -222,6 +282,7 @@ impl cosmic::Application for App {
                 view.view(profile, self.session.saved_table(), self.session.work())
             }
             Page::Sensor | Page::Lights => self.tuning_view(),
+            Page::Dock => dock::view(&self.session.dock, &self.dock_picker).map(Message::Dock),
             Page::Backup => backup::view(
                 &self.session.backup,
                 self.session.state.is_some(),
@@ -230,10 +291,7 @@ impl cosmic::Application for App {
             )
             .map(|m| Do(M::Backup(m))),
         };
-        widget::row::with_children(vec![pages.into(), content])
-            .spacing(16)
-            .padding([8, 16, 12, 16])
-            .into()
+        widget::container(content).padding([8, 16, 12, 16]).into()
     }
 }
 
@@ -276,38 +334,73 @@ impl App {
     }
 
     fn buttons_page<'a>(&'a self, table: &'a [u8]) -> Element<'a, Message> {
-        let layers = widget::row::with_children(vec![
-            text::title3("Buttons").width(Length::Fill).into(),
-            choice("Normal", !self.session.shifted, Do(M::Layer(false))).into(),
-            choice("Easy-Shift held", self.session.shifted, Do(M::Layer(true))).into(),
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let picture = drawing::svg(self.session.input, &accent()).into_bytes();
-        let picture = svg(svg::Handle::from_memory(picture))
-            .width(Length::Fixed(drawing::WIDTH))
-            .height(Length::Fixed(drawing::HEIGHT));
-        let mouse = widget::row::with_children(vec![
-            self.labels(&drawing::LEFT, table),
-            picture.into(),
-            self.labels(&drawing::RIGHT, table),
-        ]);
-        let left = widget::column::with_children(vec![
-            layers.into(),
-            widget::scrollable(widget::container(mouse).center_x(Length::Fill))
+        let body = responsive(move |size| {
+            let left = self.inputs(table, size.width - CHOICES - GAP);
+            widget::row::with_children(vec![left, self.choices(table)])
+                .spacing(GAP)
                 .height(Length::Fill)
-                .into(),
-        ])
-        .spacing(16)
-        .width(Length::Fill);
-
-        let body = widget::row::with_children(vec![left.into(), self.choices(table)])
-            .spacing(24)
-            .height(Length::Fill);
+                .into()
+        });
         widget::column::with_children(vec![body.into(), self.save_bar()])
             .spacing(12)
             .into()
+    }
+
+    /// Everything that can be pressed. Without room for the picture of the
+    /// mouse there are only the labels, in one column if need be.
+    fn inputs<'a>(&'a self, table: &[u8], width: f32) -> Element<'a, Message> {
+        let column = width < 2.0 * LABEL + LABEL_GAP;
+        let picture = width >= 2.0 * LABEL + drawing::WIDTH;
+        let layers = [
+            ("Normal", false),
+            (
+                if column {
+                    "Easy-Shift"
+                } else {
+                    "Easy-Shift held"
+                },
+                true,
+            ),
+        ]
+        .map(|(name, on)| choice(name, self.session.shifted == on, Do(M::Layer(on))).into());
+        let layers = widget::row::with_children(Vec::from(layers)).spacing(8);
+        let title = text::title3("Buttons").width(Length::Fill);
+        let top: Element<_> = if column {
+            widget::column::with_children(vec![title.into(), layers.into()])
+                .spacing(8)
+                .into()
+        } else {
+            widget::row::with_children(vec![title.into(), layers.into()])
+                .align_y(Alignment::Center)
+                .into()
+        };
+        let [left, right] =
+            [&drawing::LEFT[..], &drawing::RIGHT[..]].map(|spots| self.labels(spots, table));
+        let labels: Element<_> = if picture {
+            let picture = drawing::svg(self.session.input, &accent()).into_bytes();
+            let picture = svg(svg::Handle::from_memory(picture))
+                .width(Length::Fixed(drawing::WIDTH))
+                .height(Length::Fixed(drawing::HEIGHT));
+            widget::row::with_children(vec![left, picture.into(), right]).into()
+        } else if column {
+            widget::column::with_children(vec![left, right])
+                .spacing(drawing::LABEL_GAP)
+                // Keeps the scrollbar off the labels.
+                .padding([0, 14, 0, 0])
+                .into()
+        } else {
+            widget::row::with_children(vec![left, right])
+                .spacing(LABEL_GAP)
+                .into()
+        };
+        let labels = widget::container(labels).center_x(Length::Fill);
+        widget::column::with_children(vec![
+            top,
+            widget::scrollable(labels).height(Length::Fill).into(),
+        ])
+        .spacing(16)
+        .width(Length::Fill)
+        .into()
     }
 
     fn labels<'a>(&'a self, spots: &'static [Spot], table: &[u8]) -> Element<'a, Message> {
@@ -326,13 +419,14 @@ impl App {
             widget::button::custom(content)
                 .class(class(s.slot == self.session.input))
                 .padding([6, 12])
-                .width(Length::Fixed(190.0))
+                .width(Length::Fill)
                 .height(Length::Fixed(drawing::LABEL_HEIGHT))
                 .on_press(Do(M::Input(s.slot)))
                 .into()
         });
         widget::column::with_children(labels.collect::<Vec<_>>())
             .spacing(drawing::LABEL_GAP)
+            .max_width(LABEL)
             .into()
     }
 
@@ -391,7 +485,7 @@ impl App {
             widget::scrollable(list).height(Length::Fill).into(),
         ])
         .spacing(12)
-        .width(Length::Fixed(300.0))
+        .width(Length::Fixed(CHOICES))
         .into()
     }
 
@@ -411,22 +505,25 @@ impl App {
     }
 }
 
-/// A titled box, with a note and buttons next to the title.
+/// A titled box, with buttons next to the title and a note below.
 fn group<'a, M: Clone + 'static>(
     title: &'static str,
     note: impl Into<String>,
     buttons: impl IntoIterator<Item = Element<'a, M>>,
     content: Element<'a, M>,
 ) -> Element<'a, M> {
-    let mut top = vec![
-        text::heading(title).into(),
-        text::body(note.into()).width(Length::Fill).into(),
-    ];
+    let note = note.into();
+    let mut top = vec![text::heading(title).width(Length::Fill).into()];
     top.extend(buttons);
     let top = widget::row::with_children(top)
         .spacing(8)
         .align_y(Alignment::Center);
-    widget::container(widget::column::with_children(vec![top.into(), content]).spacing(10))
+    let mut parts = vec![top.into()];
+    if !note.is_empty() {
+        parts.push(text::body(note).into());
+    }
+    parts.push(content);
+    widget::container(widget::column::with_children(parts).spacing(10))
         .class(theme::Container::Card)
         .padding(12)
         .width(Length::Fill)

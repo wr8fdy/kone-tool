@@ -9,6 +9,7 @@
 
 pub mod backup;
 pub mod chart;
+pub mod dock;
 pub mod drawing;
 pub mod macros;
 pub mod panel;
@@ -42,6 +43,7 @@ pub enum Page {
     Macros,
     Sensor,
     Lights,
+    Dock,
     Backup,
 }
 
@@ -137,6 +139,7 @@ pub enum Message {
     Backup(backup::Message),
     Macros(macros::Message),
     Tuning(tuning::Message),
+    Dock(dock::Message),
     /// Switch the mouse to this profile.
     Profile(u8),
     /// Select a button.
@@ -158,6 +161,7 @@ pub struct Session {
     job: Option<Job>,
     reading: Option<Reading>,
     pub macros: macros::Page,
+    pub dock: dock::Page,
     /// What is being done with a macro, and how much of it is done.
     macro_work: Option<Work>,
     commands: Option<Sender<Command>>,
@@ -191,6 +195,7 @@ impl Session {
             job: None,
             reading: None,
             macros: macros::Page::open(),
+            dock: dock::Page::default(),
             macro_work: None,
             commands: None,
             state: None,
@@ -218,9 +223,17 @@ impl Session {
                     self.macros.stop();
                 }
                 self.page = page;
+                if page == Page::Dock {
+                    self.send(Command::ReadDock);
+                }
                 self.show_profile();
             }
             Message::Tuning(message) => self.tune(message),
+            Message::Dock(message) => {
+                if let Some(command) = self.dock.update(message) {
+                    self.send(command);
+                }
+            }
             Message::Copy(message) => self.copy(message),
             Message::Backup(message) => self.back_up(message),
             Message::Macros(message) => {
@@ -689,7 +702,12 @@ impl Session {
 
     fn mouse(&mut self, update: Update) {
         match update {
-            Update::Started(commands) => self.commands = Some(commands),
+            Update::Started(commands) => {
+                self.commands = Some(commands);
+                if self.page == Page::Dock {
+                    self.send(Command::ReadDock);
+                }
+            }
             Update::State(state) => {
                 let shown = self.state.map(|s| s.profile);
                 self.state = Some(state);
@@ -769,6 +787,10 @@ impl Session {
                 self.writing = 0;
                 self.status = error;
             }
+            Update::Dock(lights) => self.dock.read(lights),
+            Update::DockWritten(lights) => self.dock.written(lights),
+            Update::DockFailed(error) => self.dock.failed(&error),
+            Update::NoDock => self.dock.missing(),
             // What is shown and edited stays; writing tells if it fails.
             Update::Asleep if self.state.is_some() => {}
             Update::Asleep => self.status = ASLEEP.into(),

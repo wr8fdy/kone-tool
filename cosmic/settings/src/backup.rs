@@ -41,16 +41,18 @@ pub fn view<'a>(
         let restore = (idle && blocked.is_none()).then_some(Message::Restore(i));
         rows.push(
             widget::row::with_children(vec![
-                text::body(whole::date(b.created_unix))
-                    .width(Length::Fixed(150.0))
-                    .into(),
-                text::body(ago(now.saturating_sub(b.created_unix)))
-                    .width(Length::Fixed(130.0))
-                    .into(),
-                text::body(format!("{}{missing}", macros(b.macros.len())))
-                    .width(Length::Fixed(190.0))
-                    .into(),
-                text::body(b.reason.as_str()).width(Length::Fill).into(),
+                widget::column::with_children(vec![
+                    text::body(whole::date(b.created_unix)).into(),
+                    text::caption(ago(now.saturating_sub(b.created_unix))).into(),
+                ])
+                .width(Length::Fixed(150.0))
+                .into(),
+                widget::column::with_children(vec![
+                    text::body(format!("{}{missing}", macros(b.macros.len()))).into(),
+                    text::caption(b.reason.as_str()).into(),
+                ])
+                .width(Length::Fill)
+                .into(),
                 widget::button::standard("Restore...")
                     .on_press_maybe(restore)
                     .into(),

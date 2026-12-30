@@ -9,7 +9,8 @@ use clap::{Parser, Subcommand};
 
 use kone::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
 use kone::decode::{self, Macro};
-use kone::hid::{self, HidRaw};
+use kone::dock::{self, Lights};
+use kone::hid::{self, HidDock, HidRaw};
 use kone::library::{Backups, OnMouse};
 use kone::protocol::{self, Direct, Mouse, PROFILES, SLOTS};
 use kone::settings::Settings;
@@ -21,7 +22,7 @@ const WATCH_SLOT: u8 = 9;
 /// Back up and inspect the onboard memory of a ROCCAT Kone XP Air.
 ///
 /// Only profile, auto, write-macro, bind, restore-buttons and restore-settings
-/// change anything saved in the mouse.
+/// change anything saved in the mouse, and only restore-dock in its dock.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -123,6 +124,11 @@ enum Command {
         /// From `backup`, or a .bin file saved before a change
         file: PathBuf,
     },
+    /// Show the lights of the charging dock
+    Dock,
+    /// Write the charging dock's lights from a .bin file saved before a change
+    /// (changes the dock)
+    RestoreDock { file: PathBuf },
     /// List the macros in a backup file
     Show {
         file: PathBuf,
@@ -203,6 +209,8 @@ fn main() -> Result<()> {
             let saved = saved_block(&file, profile, |p| p.settings.as_ref())?;
             restore_settings(profile - 1, saved)
         }
+        Command::Dock => show_dock(),
+        Command::RestoreDock { file } => restore_dock(&file),
         Command::Show { file, events } => show(&Backup::load(&file)?, events),
     }
 }
@@ -473,6 +481,46 @@ fn restore_settings(profile: u8, saved: Vec<u8>) -> Result<()> {
     println!("Previous settings saved to {}", file.display());
     mouse.write_settings(profile, &new)?;
     kone::notice::settings_written(profile);
+    println!("Written, and verified by reading back.");
+    Ok(())
+}
+
+fn open_dock() -> Result<HidDock> {
+    HidDock::open(&hid::find_dock().context("no charging dock found")?)
+}
+
+fn show_dock() -> Result<()> {
+    let lights = dock::read(&mut open_dock()?)?;
+    let effect = dock::EFFECTS.iter().find(|e| e.0 == lights.effect());
+    println!(
+        "Effect: {}, speed {}, brightness {}",
+        effect.map_or("unknown", |e| e.1),
+        lights.speed(),
+        lights.brightness()
+    );
+    for light in 0..dock::LIGHTS {
+        let [r, g, b] = lights.light(light);
+        println!("Light {}: #{r:02x}{g:02x}{b:02x}", light + 1);
+    }
+    let hex: String = lights.bytes().iter().map(|b| format!("{b:02x} ")).collect();
+    println!("Record: {}", hex.trim_end());
+    Ok(())
+}
+
+fn restore_dock(file: &Path) -> Result<()> {
+    let data = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let new = Lights::new(data)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut dock = open_dock()?;
+    let before = dock::read(&mut dock)?;
+    if before == new {
+        println!("Same lights as before; nothing was written.");
+        return Ok(());
+    }
+    let saved = PathBuf::from(format!("dock-lights-{now}.bin"));
+    backup::write_private(&saved, before.bytes())?;
+    println!("Previous lights saved to {}", saved.display());
+    dock::write(&mut dock, &new)?;
     println!("Written, and verified by reading back.");
     Ok(())
 }

@@ -135,7 +135,11 @@ impl Panel {
             | Update::Progress(_)
             | Update::MacroWritten
             | Update::MacroChecked(_)
-            | Update::MacroRead(_) => {}
+            | Update::MacroRead(_)
+            | Update::Dock(_)
+            | Update::DockWritten(_)
+            | Update::DockFailed(_)
+            | Update::NoDock => {}
             Update::Unplugged => {
                 self.state = None;
                 self.error = None;

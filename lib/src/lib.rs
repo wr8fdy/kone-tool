@@ -7,6 +7,7 @@ pub mod auto;
 pub mod backup;
 pub mod copy;
 pub mod decode;
+pub mod dock;
 pub mod hid;
 pub mod library;
 pub mod link;

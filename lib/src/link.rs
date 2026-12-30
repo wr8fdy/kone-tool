@@ -9,7 +9,8 @@ use anyhow::{Context, Result, ensure};
 use crate::actions::{Record, has_left_click};
 use crate::backup;
 use crate::decode::{Macro, record};
-use crate::hid::{self, Event, Events, HidRaw};
+use crate::dock::{self, Lights};
+use crate::hid::{self, Event, Events, HidDock, HidRaw};
 use crate::notice;
 use crate::protocol::{Asleep, Direct, Mouse, with_button};
 use crate::settings;
@@ -55,6 +56,12 @@ pub enum Command {
     ReadMacro,
     /// Compares the last started macro with this one.
     CheckMacro(Vec<u8>),
+    /// The lights of the charging dock. These two don't need the mouse.
+    ReadDock,
+    WriteDock {
+        old: Lights,
+        new: Lights,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +89,12 @@ pub enum Update {
     /// a request that needed it fails instead.
     Asleep,
     Unplugged,
+    /// What the charging dock holds.
+    Dock(Lights),
+    /// What it holds after `Command::WriteDock`.
+    DockWritten(Lights),
+    DockFailed(String),
+    NoDock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +155,14 @@ fn work(send: &impl Fn(Update) -> bool, commands: &Receiver<Command>) {
             Err(RecvTimeoutError::Timeout) => Command::Refresh,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        if let Command::ReadDock | Command::WriteDock { .. } = command {
+            let update =
+                run_dock(command, send).unwrap_or_else(|e| Update::DockFailed(format!("{e:#}")));
+            if !send(update) {
+                return;
+            }
+            continue;
+        }
         let only_looking = command == Command::Refresh;
         let result = run(command, send);
         refresh = next_refresh(refresh, result.is_err());
@@ -166,6 +187,24 @@ fn next_refresh(last: Duration, failed: bool) -> Duration {
         true if last == REFRESH => RETRY,
         true => (last * 2).min(REFRESH),
     }
+}
+
+fn run_dock(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
+    let Some(node) = hid::find_dock() else {
+        return Ok(Update::NoDock);
+    };
+    let mut dock = HidDock::open(&node)?;
+    let now = dock::read(&mut dock)?;
+    let Command::WriteDock { old, new } = command else {
+        return Ok(Update::Dock(now));
+    };
+    if now != old {
+        send(Update::Dock(now));
+        anyhow::bail!("another program changed the dock, so nothing was saved; try again");
+    }
+    save_file("dock-lights", now.bytes())?;
+    dock::write(&mut dock, &new)?;
+    Ok(Update::DockWritten(new))
 }
 
 /// Opens the mouse only for this one command, so other programs can use it.
@@ -268,6 +307,7 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
             let held = mouse.macro_slot_with(data[3], data[4], progress)?;
             return Ok(Update::MacroChecked(held == data));
         }
+        Command::ReadDock | Command::WriteDock { .. } => unreachable!("see `work`"),
     }
     // `connect` has checked that this holds the profile and their number.
     let profiles = mouse.read(Direct::ActiveProfile)?;
@@ -280,10 +320,14 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
 }
 
 fn save_backup(what: &str, profile: u8, data: &[u8]) -> Result<()> {
+    save_file(&format!("{what}-profile{}", profile + 1), data)
+}
+
+fn save_file(name: &str, data: &[u8]) -> Result<()> {
     let dir = backup::data_dir()?.join("backups");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    let file = dir.join(format!("{what}-profile{}-{now}.bin", profile + 1));
+    let file = dir.join(format!("{name}-{now}.bin"));
     backup::write_private(&file, data)
 }
 

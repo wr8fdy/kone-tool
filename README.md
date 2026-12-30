@@ -32,8 +32,8 @@ mouse is asleep, move it first.
     sudo cp udev/70-kone-tool.rules /etc/udev/rules.d/
     sudo udevadm control --reload
 
-Then replug the mouse and the receiver. If you installed an older copy of the
-rules, install them again: they didn't include the receiver.
+Then replug the mouse, the receiver and the dock. If you installed an older copy
+of the rules, install them again: they didn't include the last two.
 
 ## Use
 
@@ -82,7 +82,7 @@ Backups contain your macros, which are keystrokes. Don't publish them.
 colour of its lights, and the battery level. Its menu switches profiles.
 `cosmic/settings/` is a window that shows what every button does and changes it,
 builds and writes macros, sets the sensor and the lights, copies profiles, and
-backs up the whole mouse. Building them needs `libxkbcommon-devel` (Fedora's
+backs up the whole mouse. It also sets the lights of the charging dock. Building them needs `libxkbcommon-devel` (Fedora's
 name) and downloads several hundred packages:
 
     cargo install --locked --path cosmic/applet
@@ -112,6 +112,11 @@ mouse". The window first saves the old values to
 `~/.local/share/kone-tool/backups/`, reads the new ones back, and restores the
 old ones if they differ. The lift-off distance is only read back. It won't save a
 profile without a left click.
+
+The dock page works without the mouse. The dock has four lights, the same for all
+profiles, and they are saved with the same care. They aren't part of a
+whole-mouse backup. `kone-tool dock` shows them, and `kone-tool restore-dock`
+writes a `dock-lights-*.bin` file saved before a change.
 
 The macros page keeps three places apart:
 
@@ -177,6 +182,10 @@ with operations 4 and 5 and target 0; byte 13 of the second answer is 1 if so.
 Then everything works as over the cable, but with target 1. This comes from the
 two projects above, and works on a real `1e7d:2cb6`, USB release 0107. That one
 didn't need the "software is running" flag for reading.
+
+The charging dock (`1e7d:2cb8` or `10f5:5019`) is a USB device of its own. Its
+lights are the 39-byte feature report 2, described by the first project above:
+see `lib/src/dock.rs`. Other reports, such as the factory reset, are never sent.
 
 Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
 

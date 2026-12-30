@@ -3,11 +3,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::dock;
 use crate::protocol::{PROFILES, REPORT_LEN, Report, Transport};
 use crate::settings::STAGES;
 
@@ -15,6 +16,12 @@ use crate::settings::STAGES;
 const WIRED_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb2), (0x10f5, 0x5015)];
 /// Its wireless receiver, under the same two brands.
 const RECEIVER_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb6), (0x10f5, 0x5017)];
+
+/// The charging dock.
+const DOCK_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb8), (0x10f5, 0x5019)];
+/// Feature report 2 with 38 bytes, which only the dock's interface for the
+/// lights has.
+const DOCK_LIGHTS: [u8; 5] = [0x85, 0x02, 0x95, 0x26, 0xb1];
 
 /// Vendor usage page 0xFF03, which only the interface with the configuration
 /// reports has.
@@ -89,6 +96,20 @@ fn choose(mut found: Vec<DeviceInfo>) -> Result<DeviceInfo> {
         1 => Ok(found.remove(0)),
         n => bail!("found {n} matching mice; connect only one"),
     }
+}
+
+/// The dock's interface for its lights, or `None` without a dock.
+pub fn find_dock() -> Option<PathBuf> {
+    fs::read_dir("/sys/class/hidraw").ok()?.find_map(|entry| {
+        let entry = entry.ok()?;
+        let hid = entry.path().join("device");
+        let id = parse_hid_id(&fs::read_to_string(hid.join("uevent")).ok()?)?;
+        let descriptor = fs::read(hid.join("report_descriptor")).ok()?;
+        let lights = descriptor
+            .windows(DOCK_LIGHTS.len())
+            .any(|w| w == DOCK_LIGHTS);
+        (DOCK_IDS.contains(&id) && lights).then(|| PathBuf::from("/dev").join(entry.file_name()))
+    })
 }
 
 /// Parses `HID_ID=0003:00001E7D:00002CB2`.
@@ -217,60 +238,98 @@ pub struct HidRaw {
 
 impl HidRaw {
     pub fn open(info: &DeviceInfo) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&info.node)
-            .map_err(|e| {
-                let hint = if e.kind() == io::ErrorKind::PermissionDenied {
-                    "; install udev/70-kone-tool.rules (see README.md)"
-                } else {
-                    ""
-                };
-                anyhow::anyhow!("opening {}: {e}{hint}", info.node.display())
-            })?;
-        // Answers carry no request ID, so two programs would read each other's.
-        let start = Instant::now();
-        while let Err(e) = file.try_lock() {
-            if start.elapsed() > LOCK_WAIT {
-                return Err(e).context("another kone-tool is using the mouse; stop it first");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
         Ok(Self {
-            file,
+            file: open_alone(&info.node)?,
             wireless: info.wireless,
         })
     }
+}
 
-    fn feature_ioctl(&self, nr: u32, report: &mut Report) -> io::Result<usize> {
-        // _IOC(_IOC_READ | _IOC_WRITE, 'H', nr, REPORT_LEN)
-        let request = (3 << 30) | ((REPORT_LEN as u32) << 16) | ((b'H' as u32) << 8) | nr;
-        // SAFETY: the request encodes REPORT_LEN, exactly the size of the
-        // buffer, and the descriptor stays open for the duration of the call.
-        let n = unsafe { libc::ioctl(self.file.as_raw_fd(), request as _, report.as_mut_ptr()) };
-        if n < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
+/// Waits until no other program has it open like this.
+fn open_alone(node: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(node)
+        .map_err(|e| {
+            let hint = if e.kind() == io::ErrorKind::PermissionDenied {
+                "; install udev/70-kone-tool.rules (see README.md)"
+            } else {
+                ""
+            };
+            anyhow::anyhow!("opening {}: {e}{hint}", node.display())
+        })?;
+    // Answers carry no request ID, so two programs would read each other's.
+    let start = Instant::now();
+    while let Err(e) = file.try_lock() {
+        if start.elapsed() > LOCK_WAIT {
+            return Err(e).context("another kone-tool is using the device; stop it first");
         }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(file)
+}
+
+const SET_FEATURE: u32 = 0x06;
+const GET_FEATURE: u32 = 0x07;
+
+fn feature_ioctl(file: &File, nr: u32, report: &mut [u8]) -> io::Result<usize> {
+    let len = u32::try_from(report.len())
+        .ok()
+        .filter(|len| *len < 1 << 14);
+    let len = len.ok_or(io::ErrorKind::InvalidInput)?;
+    // _IOC(_IOC_READ | _IOC_WRITE, 'H', nr, len)
+    let request = (3 << 30) | (len << 16) | ((b'H' as u32) << 8) | nr;
+    // SAFETY: the request encodes exactly the size of the buffer, and the
+    // descriptor stays open for the duration of the call.
+    let n = unsafe { libc::ioctl(file.as_raw_fd(), request as _, report.as_mut_ptr()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+/// The charging dock, open for its lights.
+pub struct HidDock(File);
+
+impl HidDock {
+    pub fn open(node: &Path) -> Result<Self> {
+        open_alone(node).map(Self)
+    }
+}
+
+impl dock::Transport for HidDock {
+    fn get(&mut self, report: u8, len: usize) -> Result<Vec<u8>> {
+        let mut data = vec![0; len];
+        data[0] = report;
+        let n = feature_ioctl(&self.0, GET_FEATURE, &mut data).context("reading from the dock")?;
+        data.truncate(n);
+        Ok(data)
+    }
+
+    fn set(&mut self, data: &[u8]) -> Result<()> {
+        feature_ioctl(&self.0, SET_FEATURE, &mut data.to_vec()).context("writing to the dock")?;
+        Ok(())
+    }
+
+    fn wait(&mut self, time: Duration) {
+        std::thread::sleep(time);
     }
 }
 
 impl Transport for HidRaw {
     fn send(&mut self, report: &Report) -> Result<()> {
         let mut buf = *report;
-        self.feature_ioctl(0x06, &mut buf) // HIDIOCSFEATURE
-            .context("sending feature report")?;
+        feature_ioctl(&self.file, SET_FEATURE, &mut buf).context("sending feature report")?;
         Ok(())
     }
 
     fn receive(&mut self) -> Result<Report> {
         let mut buf = [0; REPORT_LEN];
         buf[0] = crate::protocol::REPORT_ID;
-        let n = self
-            .feature_ioctl(0x07, &mut buf) // HIDIOCGFEATURE
-            .context("reading feature report")?;
+        let n =
+            feature_ioctl(&self.file, GET_FEATURE, &mut buf).context("reading feature report")?;
         if n < 5 {
             bail!("short feature report: {n} bytes");
         }

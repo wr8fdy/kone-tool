@@ -15,6 +15,8 @@ use crate::choice;
 use kone::app::tuning::{Change, Message as Tune, dpi_at, position};
 
 const LABEL: f32 = 130.0;
+/// Width of the colours.
+const COLOURS: f32 = 302.0;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -45,11 +47,26 @@ impl Picker {
 
     /// Shows the colour that the settings hold now.
     pub fn follow(&mut self, s: &Settings) {
-        let colour = s.light(self.light.unwrap_or(LIGHTS[0].0));
+        self.show(s.light(self.light.unwrap_or(LIGHTS[0].0)));
+    }
+
+    pub fn show(&mut self, colour: [u8; 3]) {
         // The picker's own hue is lost in greys, so it isn't reset for nothing.
         if colour != self.colour {
             *self = Self::new(self.light, colour);
         }
+    }
+
+    pub fn view<'a, M: Clone + 'static>(
+        &'a self,
+        message: fn(ColorPickerUpdate) -> M,
+    ) -> Element<'a, M> {
+        self.model
+            .builder(message)
+            .width(Length::Fixed(270.0))
+            .height(Length::Fixed(170.0))
+            .build("Recent colours", "Copy", "Copied")
+            .into()
     }
 
     /// The new colour, if the update chose one.
@@ -167,49 +184,60 @@ pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
 }
 
 pub fn lights<'a>(s: &Settings, picker: &'a Picker) -> Element<'a, Message> {
+    let s = s.clone();
+    panes(move || (light_effects(&s), light_colours(&s, picker)))
+}
+
+fn light_effects<'a>(s: &Settings) -> Vec<Element<'a, Message>> {
+    let slide = |change: fn(u8) -> Change| move |v| Do(Tune::Slide(change(v)));
     let effect = s.effect();
     let brightness = u32::from(s.brightness());
-    let left = page(
-        vec![
-            text::title3("Lights").into(),
-            section(
-                "Effect",
-                "AIMO, Colour wave and Battery level choose colours by themselves.",
-                effects(&EFFECTS, effect, Change::Effect),
-            ),
-            slider(
-                "Brightness",
-                s.brightness(),
-                0..=255,
-                Change::Brightness,
-                format!("{}%", (brightness * 100 + 127) / 255),
-            ),
-            slider(
-                "Effect speed",
-                s.speed(),
-                1..=MAX_SPEED,
-                Change::Speed,
-                format!("{} of {MAX_SPEED}", s.speed()),
-            ),
-            section(
-                "When the mouse isn't used",
-                "Turning the lights off saves battery.",
-                effects(&IDLE_EFFECTS, s.idle_effect(), Change::IdleEffect),
-            ),
-        ]
-        .into_iter()
-        .chain((s.idle_effect() != STAY_ON).then(|| {
-            slider(
-                "After",
-                s.idle_minutes(),
-                1..=MAX_IDLE_MINUTES,
-                Change::IdleMinutes,
-                format!("{} min", s.idle_minutes()),
-            )
-        }))
-        .collect(),
-    );
+    vec![
+        text::title3("Lights").into(),
+        section(
+            "Effect",
+            "AIMO, Colour wave and Battery level choose colours by themselves.",
+            effects(&EFFECTS, effect, |e| Do(Tune::Set(Change::Effect(e)))),
+        ),
+        slider(
+            "Brightness",
+            s.brightness(),
+            0..=255,
+            slide(Change::Brightness),
+            Do(Tune::Released),
+            format!("{}%", (brightness * 100 + 127) / 255),
+        ),
+        slider(
+            "Effect speed",
+            s.speed(),
+            1..=MAX_SPEED,
+            slide(Change::Speed),
+            Do(Tune::Released),
+            format!("{} of {MAX_SPEED}", s.speed()),
+        ),
+        section(
+            "When the mouse isn't used",
+            "Turning the lights off saves battery.",
+            effects(&IDLE_EFFECTS, s.idle_effect(), |e| {
+                Do(Tune::Set(Change::IdleEffect(e)))
+            }),
+        ),
+    ]
+    .into_iter()
+    .chain((s.idle_effect() != STAY_ON).then(|| {
+        slider(
+            "After",
+            s.idle_minutes(),
+            1..=MAX_IDLE_MINUTES,
+            slide(Change::IdleMinutes),
+            Do(Tune::Released),
+            format!("{} min", s.idle_minutes()),
+        )
+    }))
+    .collect()
+}
 
+fn light_colours<'a>(s: &Settings, picker: &'a Picker) -> Vec<Element<'a, Message>> {
     let mut swatches = widget::column::with_capacity(3).spacing(6).push(
         choice(
             "All lights",
@@ -223,45 +251,66 @@ pub fn lights<'a>(s: &Settings, picker: &'a Picker) -> Element<'a, Message> {
     let (wheel, body) = LIGHTS.split_at(1);
     for pair in std::iter::once(wheel).chain(body.chunks(2)) {
         let pair = pair.iter().map(|&(i, name)| {
-            let on = picker.light == Some(i);
-            let content =
-                widget::row::with_children(vec![swatch(s.light(i)), text::body(name).into()])
-                    .spacing(8)
-                    .align_y(Alignment::Center);
-            widget::button::custom(content)
-                .class(crate::class(on))
-                .padding([6, 12])
-                .width(Length::Fill)
-                .on_press(Message::PickLight(Some(i)))
-                .into()
+            light_button(
+                name,
+                s.light(i),
+                picker.light == Some(i),
+                Message::PickLight(Some(i)),
+            )
         });
         swatches = swatches.push(widget::row::with_children(pair.collect::<Vec<_>>()).spacing(6));
     }
-    let colour = picker
-        .model
-        .builder(Message::Picker)
-        .width(Length::Fixed(270.0))
-        .height(Length::Fixed(170.0))
-        .build("Recent colours", "Copy", "Copied");
-    let right = widget::column::with_children(vec![
+    vec![
         text::title4("Colours").into(),
         text::caption("Neighbouring lights blend where they meet.").into(),
         swatches.into(),
-        Element::from(colour),
-    ])
-    .spacing(12)
-    // Keeps the scrollbar off the buttons.
-    .padding([0, 14, 0, 0])
-    .apply(widget::scrollable)
-    .width(Length::Fixed(316.0))
-    .height(Length::Fill);
+        picker.view(Message::Picker),
+    ]
+}
 
-    widget::row::with_children(vec![left, right.into()])
-        .spacing(24)
+/// The settings with the colours next to them, or below without the room.
+pub fn panes<'a, M: 'static>(
+    parts: impl Fn() -> (Vec<Element<'a, M>>, Vec<Element<'a, M>>) + 'a,
+) -> Element<'a, M> {
+    widget::responsive(move |size| {
+        let (mut left, right) = parts();
+        let right = widget::column::with_children(right).spacing(12);
+        if size.width < 760.0 {
+            left.push(right.width(Length::Fixed(COLOURS)).into());
+            return page(left);
+        }
+        let right = right
+            // Keeps the scrollbar off the buttons.
+            .padding([0, 14, 0, 0])
+            .apply(widget::scrollable)
+            .width(Length::Fixed(COLOURS + 14.0))
+            .height(Length::Fill);
+        widget::row::with_children(vec![page(left), right.into()])
+            .spacing(24)
+            .into()
+    })
+    .into()
+}
+
+/// Picks one light, and shows its colour.
+pub fn light_button<'a, M: Clone + 'static>(
+    name: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    rgb: [u8; 3],
+    on: bool,
+    message: M,
+) -> Element<'a, M> {
+    let content = widget::row::with_children(vec![swatch(rgb), text::body(name).into()])
+        .spacing(8)
+        .align_y(Alignment::Center);
+    widget::button::custom(content)
+        .class(crate::class(on))
+        .padding([6, 12])
+        .width(Length::Fill)
+        .on_press(message)
         .into()
 }
 
-fn page(parts: Vec<Element<'_, Message>>) -> Element<'_, Message> {
+pub fn page<M: 'static>(parts: Vec<Element<'_, M>>) -> Element<'_, M> {
     widget::column::with_children(parts)
         .spacing(22)
         .padding([0, 14, 0, 0])
@@ -272,11 +321,11 @@ fn page(parts: Vec<Element<'_, Message>>) -> Element<'_, Message> {
         .into()
 }
 
-fn section<'a>(
+pub fn section<'a, M: 'static>(
     title: &'a str,
     hint: &'a str,
-    content: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
+    content: impl Into<Element<'a, M>>,
+) -> Element<'a, M> {
     widget::column::with_children(vec![
         text::heading(title).into(),
         text::caption(hint).into(),
@@ -286,32 +335,33 @@ fn section<'a>(
     .into()
 }
 
-fn effects<'a>(
+pub fn effects<'a, M: Clone + 'static>(
     all: &[(u8, &'static str)],
     now: u8,
-    change: fn(u8) -> Change,
-) -> Element<'a, Message> {
+    message: impl Fn(u8) -> M,
+) -> Element<'a, M> {
     let mut rows = widget::column::with_capacity(2).spacing(6);
     for part in all.chunks(4) {
         let part = part
             .iter()
-            .map(|&(value, name)| choice(name, value == now, Do(Tune::Set(change(value)))).into());
+            .map(|&(value, name)| choice(name, value == now, message(value)).into());
         rows = rows.push(widget::row::with_children(part.collect::<Vec<_>>()).spacing(6));
     }
     rows.into()
 }
 
-fn slider<'a>(
+pub fn slider<'a, M: Clone + 'static>(
     name: &'a str,
     value: u8,
     range: std::ops::RangeInclusive<u8>,
-    change: fn(u8) -> Change,
+    message: impl Fn(u8) -> M + 'a,
+    released: M,
     shown: String,
-) -> Element<'a, Message> {
+) -> Element<'a, M> {
     widget::row::with_children(vec![
         text::heading(name).width(Length::Fixed(LABEL)).into(),
-        widget::slider(range, value, move |v| Do(Tune::Slide(change(v))))
-            .on_release(Do(Tune::Released))
+        widget::slider(range, value, message)
+            .on_release(released)
             .into(),
         text::body(shown).width(Length::Fixed(60.0)).into(),
     ])
@@ -320,7 +370,7 @@ fn slider<'a>(
     .into()
 }
 
-fn swatch<'a>([r, g, b]: [u8; 3]) -> Element<'a, Message> {
+fn swatch<'a, M: 'static>([r, g, b]: [u8; 3]) -> Element<'a, M> {
     let style = move |theme: &cosmic::Theme| widget::container::Style {
         background: Some(Background::Color(Color::from_rgb8(r, g, b))),
         border: Border {
