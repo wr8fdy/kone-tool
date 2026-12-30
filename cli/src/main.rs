@@ -493,7 +493,7 @@ fn show_dock() -> Result<()> {
     let lights = dock::read(&mut open_dock()?)?;
     let effect = dock::EFFECTS.iter().find(|e| e.0 == lights.effect());
     println!(
-        "Effect: {}, speed {}, brightness {}",
+        "Effect: {}, speed {} of 255, brightness {} of 255",
         effect.map_or("unknown", |e| e.1),
         lights.speed(),
         lights.brightness()

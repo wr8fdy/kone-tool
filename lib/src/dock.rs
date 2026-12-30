@@ -37,12 +37,13 @@ const DELAY: Duration = Duration::from_millis(50);
 const POLLS: usize = 30;
 const ATTEMPTS: usize = 3;
 
-/// Each light has 8 bytes: effect, speed, brightness, an unknown one, red,
+/// Each light has 8 bytes: effect, delay, brightness, an unknown one, red,
 /// green, blue and another unknown one.
 const FIRST: usize = 2;
 const SIZE: usize = 8;
 const EFFECT: usize = 0;
-const SPEED: usize = 1;
+/// 0 is the fastest and 255 the slowest, tried with Blink on a real dock.
+const DELAY_BYTE: usize = 1;
 const BRIGHTNESS: usize = 2;
 const COLOUR: usize = 4;
 
@@ -77,12 +78,13 @@ impl Lights {
         self.set_all(EFFECT, effect);
     }
 
+    /// 255 is the fastest.
     pub fn speed(&self) -> u8 {
-        self.0[FIRST + SPEED]
+        u8::MAX - self.0[FIRST + DELAY_BYTE]
     }
 
     pub fn set_speed(&mut self, speed: u8) {
-        self.set_all(SPEED, speed);
+        self.set_all(DELAY_BYTE, u8::MAX - speed);
     }
 
     pub fn brightness(&self) -> u8 {
@@ -235,6 +237,7 @@ pub mod tests {
         new.set_brightness(99);
         new.set_light(3, [1, 2, 3]);
         assert_eq!((new.effect(), new.speed(), new.brightness()), (1, 3, 99));
+        assert_eq!(new.bytes()[3], 252, "stored as a delay");
         assert_eq!((new.light(2), new.light(3)), ([255, 255, 0], [1, 2, 3]));
         let changed: Vec<_> = (0..LEN)
             .filter(|&i| old.bytes()[i] != new.bytes()[i])

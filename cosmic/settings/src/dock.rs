@@ -49,7 +49,6 @@ pub fn view<'a>(dock: &'a Page, picker: &'a Picker) -> Element<'a, Message> {
 
 fn light_effects<'a>(lights: &Lights) -> Vec<Element<'a, Message>> {
     let slide = |change: fn(u8) -> Change| move |v| Do(Dock::Slide(change(v)));
-    let brightness = u32::from(lights.brightness());
     vec![
         text::title3("Dock lights").into(),
         section(
@@ -65,7 +64,7 @@ fn light_effects<'a>(lights: &Lights) -> Vec<Element<'a, Message>> {
             0..=255,
             slide(Change::Brightness),
             Do(Dock::Released),
-            format!("{}%", (brightness * 100 + 127) / 255),
+            percent(lights.brightness()),
         ),
         slider(
             "Effect speed",
@@ -73,9 +72,13 @@ fn light_effects<'a>(lights: &Lights) -> Vec<Element<'a, Message>> {
             0..=255,
             slide(Change::Speed),
             Do(Dock::Released),
-            lights.speed().to_string(),
+            percent(lights.speed()),
         ),
     ]
+}
+
+fn percent(value: u8) -> String {
+    format!("{}%", (u32::from(value) * 100 + 127) / 255)
 }
 
 fn light_colours<'a>(lights: &Lights, picker: &'a Picker) -> Vec<Element<'a, Message>> {
