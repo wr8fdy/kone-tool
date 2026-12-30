@@ -31,7 +31,9 @@ use crate::whole::{self, Now};
 
 /// First slot of the layer that is active while Easy-Shift is held.
 pub const SHIFTED: u8 = 15;
-pub const NO_MOUSE: &str = "No mouse found. Connect the Kone XP Air with its cable; the wireless receiver isn't supported yet.";
+pub const NO_MOUSE: &str =
+    "No mouse found. Connect the Kone XP Air with its cable or its wireless receiver.";
+pub const ASLEEP: &str = "The mouse is asleep or switched off. Move it to wake it up.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -767,6 +769,9 @@ impl Session {
                 self.writing = 0;
                 self.status = error;
             }
+            // What is shown and edited stays; writing tells if it fails.
+            Update::Asleep if self.state.is_some() => {}
+            Update::Asleep => self.status = ASLEEP.into(),
             Update::Unplugged => {
                 self.stop_job("the mouse was unplugged");
                 self.backup.question = None;
@@ -1225,6 +1230,19 @@ mod tests {
         app.mouse(Update::Unplugged);
         assert_eq!((app.work(), app.backup.saved.len()), (None, 3));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_edits_while_the_mouse_sleeps() {
+        let mut app = app();
+        app.tune(M::Set(Change::Stage(0)));
+        let (state, changed) = (app.state, app.changed());
+        assert_eq!(changed.len(), 1);
+        app.mouse(Update::Asleep);
+        assert_eq!((app.state, app.changed()), (state, changed));
+        app.mouse(Update::Unplugged);
+        app.mouse(Update::Asleep);
+        assert_eq!(app.status, ASLEEP);
     }
 
     #[test]

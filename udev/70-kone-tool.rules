@@ -1,3 +1,6 @@
-# Let the logged-in user open the Kone XP Air (wired) without root.
+# Let the logged-in user open the Kone XP Air without root:
+# on its cable, then through its wireless receiver.
 KERNEL=="hidraw*", ATTRS{idVendor}=="1e7d", ATTRS{idProduct}=="2cb2", TAG+="uaccess"
 KERNEL=="hidraw*", ATTRS{idVendor}=="10f5", ATTRS{idProduct}=="5015", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1e7d", ATTRS{idProduct}=="2cb6", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="10f5", ATTRS{idProduct}=="5017", TAG+="uaccess"

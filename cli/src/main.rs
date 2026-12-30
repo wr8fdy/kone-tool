@@ -209,10 +209,11 @@ fn main() -> Result<()> {
 
 fn print_device(d: &hid::DeviceInfo) {
     println!(
-        "{} ({:04x}:{:04x}), USB release {}, {}",
+        "{} ({:04x}:{:04x}), {}, USB release {}, {}",
         d.name,
         d.vendor,
         d.product,
+        if d.wireless { "wireless" } else { "cable" },
         d.release,
         d.node.display()
     );

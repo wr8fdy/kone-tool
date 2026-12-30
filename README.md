@@ -25,12 +25,15 @@ write, replug the mouse and run `restore-buttons` or `restore-settings`.
 
 ## Setup
 
-Connect the mouse with its cable; the wireless receiver isn't supported yet.
+Connect the mouse with its cable or its wireless receiver. If both are plugged
+in, the cable is used. The receiver must already be paired with the mouse. If the
+mouse is asleep, move it first.
 
     sudo cp udev/70-kone-tool.rules /etc/udev/rules.d/
     sudo udevadm control --reload
 
-Then replug the mouse.
+Then replug the mouse and the receiver. If you installed an older copy of the
+rules, install them again: they didn't include the receiver.
 
 ## Use
 
@@ -168,6 +171,12 @@ GPL-3.0, so programs that use it and are distributed must be too.
 
 Over the cable the target byte is 0. With 1, meant for the receiver, the mouse
 refuses everything with status `0x0c`.
+
+The receiver (`1e7d:2cb6` or `10f5:5017`) is first asked whether it has a mouse,
+with operations 4 and 5 and target 0; byte 13 of the second answer is 1 if so.
+Then everything works as over the cable, but with target 1. This comes from the
+two projects above, and works on a real `1e7d:2cb6`, USB release 0107. That one
+didn't need the "software is running" flag for reading.
 
 Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
 

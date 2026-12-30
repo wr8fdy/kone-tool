@@ -18,8 +18,10 @@ use crate::settings::Settings;
 pub const REPORT_ID: u8 = 0x06;
 pub const REPORT_LEN: usize = 30;
 const PAYLOAD_LEN: usize = 25;
-/// 0 addresses a mouse on the cable; 1 is the mouse behind the receiver.
-const TARGET: u8 = 0;
+/// The device on the USB port itself: a mouse on the cable, or the receiver.
+const TARGET_USB: u8 = 0;
+/// The mouse behind the receiver.
+const TARGET_WIRELESS: u8 = 1;
 
 pub const PROFILES: u8 = 5;
 /// 15 inputs on the normal layer, then the same 15 with Easy-Shift held.
@@ -28,6 +30,8 @@ pub const SETTINGS_LEN: usize = 78;
 pub const BUTTONS_LEN: usize = 125;
 pub const MACRO_LEN: usize = 1043;
 
+/// Two steps that ask the receiver, not the mouse, whether a mouse is connected.
+const OP_LINK: [u8; 2] = [0x04, 0x05];
 const OP_SELECT: u8 = 0x06;
 const OP_READ: u8 = 0x07;
 const OP_OK: u8 = 0x08;
@@ -41,6 +45,9 @@ const CMD_SESSION: u8 = 0x4e;
 /// The mouse needs time to prepare an answer; the macOS tool uses 90 ms.
 const DELAY: Duration = Duration::from_millis(90);
 const ATTEMPTS: usize = 3;
+/// The receiver answers sooner, but may need several tries.
+const LINK_DELAY: Duration = Duration::from_millis(50);
+const LINK_ATTEMPTS: usize = 20;
 
 pub type Report = [u8; REPORT_LEN];
 
@@ -48,6 +55,8 @@ pub trait Transport {
     fn send(&mut self, report: &Report) -> Result<()>;
     fn receive(&mut self) -> Result<Report>;
     fn wait(&mut self, time: Duration);
+    /// Whether this is the wireless receiver and not the mouse itself.
+    fn is_receiver(&self) -> bool;
 }
 
 /// Values that are read in one request, without selecting anything first.
@@ -74,16 +83,31 @@ impl fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
-fn request(command: u8, operation: u8, payload: &[u8]) -> Report {
+/// The receiver is there, but no mouse is connected to it.
+#[derive(Debug)]
+pub struct Asleep;
+
+impl fmt::Display for Asleep {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(
+            "the receiver can't reach the mouse; it may be asleep, switched off or too far away. \
+             Move it and try again",
+        )
+    }
+}
+
+impl std::error::Error for Asleep {}
+
+fn request(target: u8, command: u8, operation: u8, payload: &[u8]) -> Report {
     let mut r = [0; REPORT_LEN];
-    r[..5].copy_from_slice(&[REPORT_ID, TARGET, command, operation, payload.len() as u8]);
+    r[..5].copy_from_slice(&[REPORT_ID, target, command, operation, payload.len() as u8]);
     r[5..5 + payload.len()].copy_from_slice(payload);
     r
 }
 
-fn parse(report: &Report, command: u8) -> Result<Vec<u8>> {
+fn parse(report: &Report, target: u8, command: u8) -> Result<Vec<u8>> {
     ensure!(
-        report[..3] == [REPORT_ID, TARGET, command],
+        report[..3] == [REPORT_ID, target, command],
         "unexpected answer to command {command:#04x}: {:02x?}",
         &report[..5]
     );
@@ -97,6 +121,7 @@ fn parse(report: &Report, command: u8) -> Result<Vec<u8>> {
 
 pub struct Mouse<T: Transport> {
     transport: T,
+    target: u8,
     session: bool,
 }
 
@@ -105,11 +130,22 @@ impl<T: Transport> Mouse<T> {
     ///
     /// If it understands the request but refuses it, a configuration session
     /// is opened. That is a temporary flag, cleared again on drop.
+    ///
+    /// Fails with `Asleep` if the receiver has no mouse to talk to.
     pub fn connect(transport: T) -> Result<Self> {
+        let target = if transport.is_receiver() {
+            TARGET_WIRELESS
+        } else {
+            TARGET_USB
+        };
         let mut mouse = Self {
             transport,
+            target,
             session: false,
         };
+        if target == TARGET_WIRELESS && !mouse.is_linked()? {
+            return Err(Asleep.into());
+        }
         if let Err(e) = mouse.read(Direct::Status) {
             if !e.is::<Rejected>() {
                 return Err(e.context(
@@ -134,25 +170,55 @@ impl<T: Transport> Mouse<T> {
         self.session
     }
 
+    /// Asks the receiver whether it has a mouse. Nothing reaches the mouse.
+    fn is_linked(&mut self) -> Result<bool> {
+        let mut answer = [0; REPORT_LEN];
+        for step in OP_LINK {
+            self.transport.send(&request(TARGET_USB, 0, step, &[]))?;
+            for _ in 0..LINK_ATTEMPTS {
+                self.transport.wait(LINK_DELAY);
+                answer = self.transport.receive()?;
+                if answer[3] != OP_BUSY {
+                    break;
+                }
+            }
+            ensure!(
+                answer[..2] == [REPORT_ID, TARGET_USB],
+                "unexpected answer from the receiver: {:02x?}",
+                &answer[..5]
+            );
+            if answer[3] != OP_OK {
+                return Ok(false);
+            }
+        }
+        Ok(answer[13] == 1)
+    }
+
     fn set_session(&mut self, on: bool) -> Result<()> {
-        let report = request(CMD_SESSION, OP_SELECT, &[on.into(), 0, 0, 0xff]);
+        let report = request(
+            self.target,
+            CMD_SESSION,
+            OP_SELECT,
+            &[on.into(), 0, 0, 0xff],
+        );
         self.transport.send(&report)?;
         self.transport.wait(DELAY);
         Ok(())
     }
 
     fn query(&mut self, command: u8) -> Result<Vec<u8>> {
-        self.transport.send(&request(command, OP_READ, &[]))?;
+        self.transport
+            .send(&request(self.target, command, OP_READ, &[]))?;
         self.transport.wait(DELAY);
         let mut answer = self.transport.receive()?;
         for _ in 1..ATTEMPTS {
-            if answer[..4] != [REPORT_ID, TARGET, command, OP_BUSY] {
+            if answer[..4] != [REPORT_ID, self.target, command, OP_BUSY] {
                 break;
             }
             self.transport.wait(DELAY);
             answer = self.transport.receive()?;
         }
-        parse(&answer, command)
+        parse(&answer, self.target, command)
     }
 
     pub fn read(&mut self, what: Direct) -> Result<Vec<u8>> {
@@ -164,7 +230,7 @@ impl<T: Transport> Mouse<T> {
         let mut attempt = 1;
         loop {
             self.transport
-                .send(&request(command, OP_SELECT, selector))?;
+                .send(&request(self.target, command, OP_SELECT, selector))?;
             self.transport.wait(DELAY);
             match self.query(command) {
                 Ok(data) if !data.is_empty() => return Ok(data),
@@ -407,7 +473,8 @@ impl<T: Transport> Mouse<T> {
 
     /// One request of a write, confirmed by the first status byte.
     fn write_step(&mut self, command: u8, payload: &[u8]) -> Result<()> {
-        self.transport.send(&request(command, OP_SELECT, payload))?;
+        self.transport
+            .send(&request(self.target, command, OP_SELECT, payload))?;
         self.transport.wait(DELAY);
         let status = self.read(Direct::Status)?;
         ensure!(
@@ -497,6 +564,8 @@ pub mod tests {
     pub struct Fake {
         log: Rc<RefCell<Vec<Report>>>,
         needs_session: bool,
+        receiver: bool,
+        asleep: bool,
         garbage: bool,
         busy: usize,
         session: bool,
@@ -518,7 +587,14 @@ pub mod tests {
     impl Transport for Fake {
         fn send(&mut self, r: &Report) -> Result<()> {
             self.log.borrow_mut().push(*r);
-            assert_eq!(r[1], 0, "the cable uses target 0");
+            if OP_LINK.contains(&r[3]) {
+                assert!(self.receiver, "only the receiver knows this");
+                assert_eq!(r[1..3], [0, 0]);
+                self.answer = request(0, 0, OP_OK, &[]);
+                self.answer[13] = (r[3] == OP_LINK[1] && !self.asleep).into();
+                return Ok(());
+            }
+            assert_eq!(r[1], u8::from(self.receiver), "wrong target");
             let payload = r[5..5 + r[4] as usize].to_vec();
             if r[3] == OP_SELECT {
                 if r[2] == CMD_SESSION {
@@ -586,7 +662,7 @@ pub mod tests {
                 }
                 _ => vec![1; 17],
             };
-            self.answer = request(r[2], OP_OK, &data);
+            self.answer = request(r[1], r[2], OP_OK, &data);
             if self.needs_session && !self.session {
                 self.answer[3] = 0x0c;
             }
@@ -604,6 +680,47 @@ pub mod tests {
             Ok(answer)
         }
         fn wait(&mut self, _: Duration) {}
+        fn is_receiver(&self) -> bool {
+            self.receiver
+        }
+    }
+
+    #[test]
+    fn works_through_the_receiver() {
+        let log = Rc::default();
+        let mut m = Mouse::connect(Fake {
+            receiver: true,
+            needs_session: true,
+            busy: 2,
+            log: Rc::clone(&log),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(m.used_session());
+        let new = with_button(&m.buttons(4).unwrap(), 25, TOGGLE);
+        m.write_buttons(4, &new).unwrap();
+        assert_eq!(m.buttons(4).unwrap(), new);
+        drop(m);
+        let log = log.borrow();
+        assert_eq!(log[0][..5], [REPORT_ID, 0, 0, 4, 0]);
+        assert_eq!(log[1][..5], [REPORT_ID, 0, 0, 5, 0]);
+        let last = log.last().unwrap();
+        assert_eq!(last[1..6], [1, CMD_SESSION, OP_SELECT, 4, 0]);
+    }
+
+    #[test]
+    fn leaves_a_sleeping_mouse_alone() {
+        let log = Rc::default();
+        let error = Mouse::connect(Fake {
+            receiver: true,
+            asleep: true,
+            log: Rc::clone(&log),
+            ..Default::default()
+        })
+        .err()
+        .unwrap();
+        assert!(error.is::<Asleep>());
+        assert_eq!(log.borrow().len(), 2, "only the receiver was asked");
     }
 
     #[test]

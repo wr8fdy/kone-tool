@@ -127,6 +127,7 @@ impl Panel {
                 self.stale.extend(self.reading.take());
                 self.error = Some(error);
             }
+            Update::Asleep => self.error = Some(super::ASLEEP.into()),
             // Only asked for by a settings window.
             Update::DpiStage(_)
             | Update::Data(..)

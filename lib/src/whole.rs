@@ -281,6 +281,7 @@ mod tests {
             product: 2,
             name: "x".into(),
             release: "1".into(),
+            wireless: false,
         };
         Backup::new(&info, 5)
     }

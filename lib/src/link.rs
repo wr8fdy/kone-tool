@@ -11,7 +11,7 @@ use crate::backup;
 use crate::decode::{Macro, record};
 use crate::hid::{self, Event, Events, HidRaw};
 use crate::notice;
-use crate::protocol::{Direct, Mouse, with_button};
+use crate::protocol::{Asleep, Direct, Mouse, with_button};
 use crate::settings;
 
 /// The mouse announces its own profile button, but not a switch made by
@@ -78,6 +78,9 @@ pub enum Update {
     MacroRead(Vec<u8>),
     /// The mouse is there, but the last request failed.
     Failed(String),
+    /// Only the receiver answers. Sent when nothing was asked of the mouse;
+    /// a request that needed it fails instead.
+    Asleep,
     Unplugged,
 }
 
@@ -100,14 +103,23 @@ pub fn start(send: impl Fn(Update) -> bool + Clone + Send + 'static) {
 /// Follows the mouse being plugged in, used and unplugged.
 fn listen(send: &impl Fn(Update) -> bool, commands: &Sender<Command>) {
     loop {
-        if let Ok(mut events) = hid::find().and_then(|d| Events::open(&d)) {
+        if let Ok(device) = hid::find()
+            && let Ok(mut events) = Events::open(&device)
+        {
             if commands.send(Command::Refresh).is_err() {
                 return;
             }
-            while let Ok(event) = events.next(REFRESH) {
+            // The receiver stays when the mouse is put on its cable.
+            let patience = if device.wireless { RECONNECT } else { REFRESH };
+            while let Ok(event) = events.next(patience) {
                 let update = match event {
                     Some(Event::Profile(profile)) => Update::Profile(profile),
                     Some(Event::DpiStage(stage)) => Update::DpiStage(stage),
+                    None if device.wireless
+                        && hid::find().is_ok_and(|now| now.node != device.node) =>
+                    {
+                        break;
+                    }
                     None => continue,
                 };
                 if !send(update) {
@@ -130,11 +142,13 @@ fn work(send: &impl Fn(Update) -> bool, commands: &Receiver<Command>) {
             Err(RecvTimeoutError::Timeout) => Command::Refresh,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        let only_looking = command == Command::Refresh;
         let result = run(command, send);
         refresh = next_refresh(refresh, result.is_err());
         let update = match result {
             Ok(update) => update,
             Err(_) if hid::find().is_err() => Update::Unplugged,
+            Err(e) if only_looking && e.is::<Asleep>() => Update::Asleep,
             Err(e) => Update::Failed(format!("{e:#}")),
         };
         if !send(update) {

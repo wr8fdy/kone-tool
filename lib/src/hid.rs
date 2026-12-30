@@ -13,10 +13,12 @@ use crate::settings::STAGES;
 
 /// Kone XP Air connected by cable: ROCCAT and Turtle Beach branded IDs.
 const WIRED_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb2), (0x10f5, 0x5015)];
+/// Its wireless receiver, under the same two brands.
+const RECEIVER_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb6), (0x10f5, 0x5017)];
 
-/// Start of the vendor collection that carries the configuration reports:
-/// usage page 0xFF03, usage 0xFF00, application collection.
-const CONFIG_COLLECTION: [u8; 8] = [0x06, 0x03, 0xff, 0x0a, 0x00, 0xff, 0xa1, 0x01];
+/// Vendor usage page 0xFF03, which only the interface with the configuration
+/// reports has.
+const CONFIG_PAGE: [u8; 3] = [0x06, 0x03, 0xff];
 
 /// The panel applet uses the mouse for well under a second at a time.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -29,8 +31,12 @@ pub struct DeviceInfo {
     pub name: String,
     /// USB bcdDevice. Not necessarily the firmware version.
     pub release: String,
+    /// This is the receiver, and the mouse is behind it.
+    pub wireless: bool,
 }
 
+/// The mouse on the cable, or else the receiver. The receiver usually stays
+/// plugged in, but can't reach the mouse while that is on the cable.
 pub fn find() -> Result<DeviceInfo> {
     let mut found = Vec::new();
     for entry in fs::read_dir("/sys/class/hidraw").context("listing hidraw devices")? {
@@ -42,7 +48,8 @@ pub fn find() -> Result<DeviceInfo> {
         let Some((vendor, product)) = parse_hid_id(&uevent) else {
             continue;
         };
-        if !WIRED_IDS.contains(&(vendor, product)) {
+        let wireless = RECEIVER_IDS.contains(&(vendor, product));
+        if !wireless && !WIRED_IDS.contains(&(vendor, product)) {
             continue;
         }
         let descriptor = fs::read(hid.join("report_descriptor")).unwrap_or_default();
@@ -67,12 +74,18 @@ pub fn find() -> Result<DeviceInfo> {
             product,
             name,
             release,
+            wireless,
         });
     }
+    choose(found)
+}
+
+fn choose(mut found: Vec<DeviceInfo>) -> Result<DeviceInfo> {
+    if found.iter().any(|d| !d.wireless) {
+        found.retain(|d| !d.wireless);
+    }
     match found.len() {
-        0 => bail!(
-            "no Kone XP Air found; connect it with the USB cable (the wireless receiver isn't supported yet)"
-        ),
+        0 => bail!("no Kone XP Air found; connect its cable or its wireless receiver"),
         1 => Ok(found.remove(0)),
         n => bail!("found {n} matching mice; connect only one"),
     }
@@ -89,8 +102,8 @@ fn parse_hid_id(uevent: &str) -> Option<(u16, u16)> {
 
 fn is_config_interface(descriptor: &[u8]) -> bool {
     descriptor
-        .windows(CONFIG_COLLECTION.len())
-        .any(|w| w == CONFIG_COLLECTION)
+        .windows(CONFIG_PAGE.len())
+        .any(|w| w == CONFIG_PAGE)
 }
 
 /// Waits for input on a device. Returns false if none came in time.
@@ -154,6 +167,7 @@ pub struct Keyboard(File);
 
 impl Keyboard {
     pub fn open() -> Result<Self> {
+        let mouse = find()?;
         for entry in fs::read_dir("/sys/class/hidraw")? {
             let entry = entry?;
             let hid = entry.path().join("device");
@@ -161,7 +175,7 @@ impl Keyboard {
             let descriptor = fs::read(hid.join("report_descriptor")).unwrap_or_default();
             // Usage page Generic Desktop, usage Keyboard, application, report 2.
             let keyboard = [0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x02];
-            if parse_hid_id(&uevent).is_some_and(|id| WIRED_IDS.contains(&id))
+            if parse_hid_id(&uevent).is_some_and(|id| id == (mouse.vendor, mouse.product))
                 && descriptor.starts_with(&keyboard)
             {
                 let node = PathBuf::from("/dev").join(entry.file_name());
@@ -196,7 +210,10 @@ fn held_keys(report: &[u8]) -> Vec<u8> {
     modifiers.chain(keys).collect()
 }
 
-pub struct HidRaw(File);
+pub struct HidRaw {
+    file: File,
+    wireless: bool,
+}
 
 impl HidRaw {
     pub fn open(info: &DeviceInfo) -> Result<Self> {
@@ -220,7 +237,10 @@ impl HidRaw {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Ok(Self(file))
+        Ok(Self {
+            file,
+            wireless: info.wireless,
+        })
     }
 
     fn feature_ioctl(&self, nr: u32, report: &mut Report) -> io::Result<usize> {
@@ -228,7 +248,7 @@ impl HidRaw {
         let request = (3 << 30) | ((REPORT_LEN as u32) << 16) | ((b'H' as u32) << 8) | nr;
         // SAFETY: the request encodes REPORT_LEN, exactly the size of the
         // buffer, and the descriptor stays open for the duration of the call.
-        let n = unsafe { libc::ioctl(self.0.as_raw_fd(), request as _, report.as_mut_ptr()) };
+        let n = unsafe { libc::ioctl(self.file.as_raw_fd(), request as _, report.as_mut_ptr()) };
         if n < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -260,6 +280,10 @@ impl Transport for HidRaw {
     fn wait(&mut self, time: Duration) {
         std::thread::sleep(time);
     }
+
+    fn is_receiver(&self) -> bool {
+        self.wireless
+    }
 }
 
 #[cfg(test)]
@@ -285,6 +309,24 @@ mod tests {
         }
         assert_eq!(parse_event(&[3, 0, 0x20, 2, 0]), None);
         assert_eq!(parse_event(&[8]), None);
+    }
+
+    #[test]
+    fn prefers_the_cable_to_the_receiver() {
+        let device = |node: &str, wireless| DeviceInfo {
+            node: node.into(),
+            vendor: 0,
+            product: 0,
+            name: String::new(),
+            release: String::new(),
+            wireless,
+        };
+        let (cable, receiver) = (device("a", false), device("b", true));
+        let node = |found| choose(found).unwrap().node;
+        assert_eq!(node(vec![receiver.clone()]), PathBuf::from("b"));
+        assert_eq!(node(vec![receiver, cable.clone()]), PathBuf::from("a"));
+        assert!(choose(vec![cable.clone(), cable]).is_err());
+        assert!(choose(Vec::new()).is_err());
     }
 
     #[test]

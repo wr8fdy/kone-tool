@@ -196,9 +196,7 @@ impl cosmic::Application for Applet {
                 );
             }
         } else if self.panel.error.is_none() {
-            content = content.push(applet::padded_control(text::body(
-                "No mouse found. Connect the Kone XP Air with its cable; the wireless receiver isn't supported yet.",
-            )));
+            content = content.push(applet::padded_control(text::body(kone::app::NO_MOUSE)));
         }
         if let Some(error) = &self.panel.error {
             content = content.push(applet::padded_control(text::body(error.as_str())));
