@@ -134,13 +134,17 @@ impl cosmic::Application for Applet {
             Some(rgb) => badge(applet.text(number), rgb).into(),
             None => applet.text(number).into(),
         };
+        let mut parts = vec![mouse.into(), number];
+        if let Some(battery) = self.panel.state.and_then(|state| state.battery) {
+            parts.push(applet.text(format!("{battery}%")).into());
+        }
         let content: Element<_> = if applet.is_horizontal() {
-            widget::row::with_children(vec![mouse.into(), number])
+            widget::row::with_children(parts)
                 .spacing(4)
                 .align_y(Alignment::Center)
                 .into()
         } else {
-            widget::column::with_children(vec![mouse.into(), number])
+            widget::column::with_children(parts)
                 .align_x(Alignment::Center)
                 .into()
         };

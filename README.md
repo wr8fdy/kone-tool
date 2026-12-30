@@ -79,7 +79,7 @@ Backups contain your macros, which are keystrokes. Don't publish them.
 <img src="docs/images/panel.png" alt="The menu of the panel applet" width="300" align="right">
 
 `cosmic/applet/` is a COSMIC panel applet. It shows the active profile in the
-colour of its lights. Its menu switches profiles and shows the battery level.
+colour of its lights, and the battery level. Its menu switches profiles.
 `cosmic/settings/` is a window that shows what every button does and changes it,
 builds and writes macros, sets the sensor and the lights, copies profiles, and
 backs up the whole mouse. Building them needs `libxkbcommon-devel` (Fedora's
