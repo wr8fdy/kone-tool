@@ -11,6 +11,14 @@ use anyhow::{Result, bail, ensure};
 
 pub const LEN: usize = 39;
 pub const LIGHTS: usize = 4;
+/// Where each light is, by its place in the record, row by row. The record goes
+/// around the dock counter-clockwise, a quarter of the ring for each light.
+pub const PLACES: [(usize, &str); LIGHTS] = [
+    (0, "Top left"),
+    (3, "Top right"),
+    (1, "Bottom left"),
+    (2, "Bottom right"),
+];
 pub const EFFECTS: [(u8, &str); 6] = [
     (1, "Steady"),
     (2, "Blink"),

@@ -498,9 +498,9 @@ fn show_dock() -> Result<()> {
         lights.speed(),
         lights.brightness()
     );
-    for light in 0..dock::LIGHTS {
+    for (light, name) in dock::PLACES {
         let [r, g, b] = lights.light(light);
-        println!("Light {}: #{r:02x}{g:02x}{b:02x}", light + 1);
+        println!("{name}: #{r:02x}{g:02x}{b:02x}");
     }
     let hex: String = lights.bytes().iter().map(|b| format!("{b:02x} ")).collect();
     println!("Record: {}", hex.trim_end());

@@ -6,7 +6,7 @@ use cosmic::widget::color_picker::ColorPickerUpdate;
 use cosmic::widget::{self, text};
 
 use kone::app::dock::{Change, Message as Dock, Page};
-use kone::dock::{EFFECTS, LIGHTS, Lights};
+use kone::dock::{EFFECTS, Lights, PLACES};
 
 use crate::tuning::{Picker, effects, light_button, panes, section, slider};
 use crate::{choice, state};
@@ -87,11 +87,10 @@ fn light_colours<'a>(lights: &Lights, picker: &'a Picker) -> Vec<Element<'a, Mes
         )
         .width(Length::Fill),
     );
-    let all: Vec<_> = (0..LIGHTS).collect();
-    for pair in all.chunks(2) {
-        let pair = pair.iter().map(|&i| {
+    for pair in PLACES.chunks(2) {
+        let pair = pair.iter().map(|&(i, name)| {
             light_button(
-                format!("Light {}", i + 1),
+                name,
                 lights.light(i),
                 picker.light == Some(i),
                 Message::PickLight(Some(i)),
