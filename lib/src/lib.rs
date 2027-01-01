@@ -17,6 +17,7 @@ pub mod protocol;
 pub mod script;
 pub mod settings;
 pub mod timers;
+pub mod ultra;
 pub mod whole;
 #[cfg(feature = "auto")]
 pub mod windows;

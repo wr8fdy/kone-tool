@@ -19,6 +19,11 @@ const RECEIVER_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb6), (0x10f5, 0x5017)];
 
 /// The charging dock.
 const DOCK_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb8), (0x10f5, 0x5019)];
+/// The Kone Pure Ultra, which has only a cable.
+const ULTRA_ID: (u16, u16) = (0x1e7d, 0x2dd2);
+/// How its configuration interface starts: usage page 0xFF01 with report 4.
+/// Another interface has a report 4 too, but not as a feature report.
+const ULTRA_CONFIG: [u8; 9] = [0x06, 0x01, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x04];
 /// Feature report 2 with 38 bytes, which only the dock's interface for the
 /// lights has.
 const DOCK_LIGHTS: [u8; 5] = [0x85, 0x02, 0x95, 0x26, 0xb1];
@@ -49,42 +54,65 @@ pub fn find() -> Result<DeviceInfo> {
     for entry in fs::read_dir("/sys/class/hidraw").context("listing hidraw devices")? {
         let entry = entry?;
         let hid = entry.path().join("device");
-        let Ok(uevent) = fs::read_to_string(hid.join("uevent")) else {
+        let Some(device) = describe(&entry) else {
             continue;
         };
-        let Some((vendor, product)) = parse_hid_id(&uevent) else {
-            continue;
-        };
-        let wireless = RECEIVER_IDS.contains(&(vendor, product));
-        if !wireless && !WIRED_IDS.contains(&(vendor, product)) {
+        let id = (device.vendor, device.product);
+        if !device.wireless && !WIRED_IDS.contains(&id) {
             continue;
         }
         let descriptor = fs::read(hid.join("report_descriptor")).unwrap_or_default();
-        if !is_config_interface(&descriptor) {
-            continue;
+        if is_config_interface(&descriptor) {
+            found.push(device);
         }
-        let name = uevent
-            .lines()
-            .find_map(|l| l.strip_prefix("HID_NAME="))
-            .unwrap_or("unknown")
-            .to_owned();
-        // hidrawN/device -> HID device -> USB interface -> USB device
-        let release = fs::canonicalize(&hid)
-            .ok()
-            .and_then(|p| Some(p.parent()?.parent()?.join("bcdDevice")))
-            .and_then(|p| fs::read_to_string(p).ok())
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_else(|| "unknown".into());
-        found.push(DeviceInfo {
-            node: PathBuf::from("/dev").join(entry.file_name()),
-            vendor,
-            product,
-            name,
-            release,
-            wireless,
-        });
     }
     choose(found)
+}
+
+/// The Kone Pure Ultra. `find` doesn't return it, because it needs `ultra`.
+pub fn find_ultra() -> Result<DeviceInfo> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/sys/class/hidraw").context("listing hidraw devices")? {
+        let entry = entry?;
+        let descriptor = fs::read(entry.path().join("device/report_descriptor"));
+        if let Some(device) = describe(&entry)
+            && (device.vendor, device.product) == ULTRA_ID
+            && descriptor.is_ok_and(|d| d.starts_with(&ULTRA_CONFIG))
+        {
+            found.push(device);
+        }
+    }
+    match found.len() {
+        0 => bail!("no Kone Pure Ultra found"),
+        1 => Ok(found.remove(0)),
+        n => bail!("found {n} Kone Pure Ultras; connect only one"),
+    }
+}
+
+fn describe(entry: &fs::DirEntry) -> Option<DeviceInfo> {
+    let hid = entry.path().join("device");
+    let uevent = fs::read_to_string(hid.join("uevent")).ok()?;
+    let (vendor, product) = parse_hid_id(&uevent)?;
+    let name = uevent
+        .lines()
+        .find_map(|l| l.strip_prefix("HID_NAME="))
+        .unwrap_or("unknown")
+        .to_owned();
+    // hidrawN/device -> HID device -> USB interface -> USB device
+    let release = fs::canonicalize(&hid)
+        .ok()
+        .and_then(|p| Some(p.parent()?.parent()?.join("bcdDevice")))
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|| "unknown".into());
+    Some(DeviceInfo {
+        node: PathBuf::from("/dev").join(entry.file_name()),
+        vendor,
+        product,
+        name,
+        release,
+        wireless: RECEIVER_IDS.contains(&(vendor, product)),
+    })
 }
 
 fn choose(mut found: Vec<DeviceInfo>) -> Result<DeviceInfo> {
@@ -290,26 +318,29 @@ fn feature_ioctl(file: &File, nr: u32, report: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-/// The charging dock, open for its lights.
-pub struct HidDock(File);
+/// A device whose feature reports each hold something else: the charging dock,
+/// or the Kone Pure Ultra.
+pub struct HidReports(File);
 
-impl HidDock {
+impl HidReports {
     pub fn open(node: &Path) -> Result<Self> {
         open_alone(node).map(Self)
     }
 }
 
-impl dock::Transport for HidDock {
+impl dock::Transport for HidReports {
     fn get(&mut self, report: u8, len: usize) -> Result<Vec<u8>> {
         let mut data = vec![0; len];
         data[0] = report;
-        let n = feature_ioctl(&self.0, GET_FEATURE, &mut data).context("reading from the dock")?;
+        let n = feature_ioctl(&self.0, GET_FEATURE, &mut data)
+            .with_context(|| format!("reading report {report}"))?;
         data.truncate(n);
         Ok(data)
     }
 
     fn set(&mut self, data: &[u8]) -> Result<()> {
-        feature_ioctl(&self.0, SET_FEATURE, &mut data.to_vec()).context("writing to the dock")?;
+        feature_ioctl(&self.0, SET_FEATURE, &mut data.to_vec())
+            .with_context(|| format!("writing report {}", data[0]))?;
         Ok(())
     }
 

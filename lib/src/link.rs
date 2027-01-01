@@ -10,7 +10,7 @@ use crate::actions::{Record, has_left_click};
 use crate::backup;
 use crate::decode::{Macro, record};
 use crate::dock::{self, Lights};
-use crate::hid::{self, Event, Events, HidDock, HidRaw};
+use crate::hid::{self, Event, Events, HidRaw, HidReports};
 use crate::notice;
 use crate::protocol::{Asleep, Direct, Mouse, with_button};
 use crate::settings;
@@ -193,7 +193,7 @@ fn run_dock(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> 
     let Some(node) = hid::find_dock() else {
         return Ok(Update::NoDock);
     };
-    let mut dock = HidDock::open(&node)?;
+    let mut dock = HidReports::open(&node)?;
     let now = dock::read(&mut dock)?;
     let Command::WriteDock { old, new } = command else {
         return Ok(Update::Dock(now));

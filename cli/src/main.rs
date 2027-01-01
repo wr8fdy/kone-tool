@@ -10,16 +10,18 @@ use clap::{Parser, Subcommand};
 use kone::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
 use kone::decode::{self, Macro};
 use kone::dock::{self, Lights};
-use kone::hid::{self, HidDock, HidRaw};
+use kone::hid::{self, HidRaw, HidReports};
 use kone::library::{Backups, OnMouse};
 use kone::protocol::{self, Direct, Mouse, PROFILES, SLOTS};
 use kone::settings::Settings;
-use kone::{actions, auto, timers, windows};
+use kone::{actions, auto, timers, ultra, windows};
 
 /// Thumb T3. Every slot has returned the same data so far.
 const WATCH_SLOT: u8 = 9;
 
 /// Back up and inspect the onboard memory of a ROCCAT Kone XP Air.
+///
+/// A Kone Pure Ultra can only be backed up so far, with ultra-backup.
 ///
 /// Only profile, auto, write-macro, bind, restore-buttons and restore-settings
 /// change anything saved in the mouse, and only restore-dock in its dock.
@@ -59,6 +61,11 @@ enum Command {
         /// Read all 150 macro slots, not only those assigned to buttons
         #[arg(long)]
         full: bool,
+    },
+    /// Save the settings and buttons of a Kone Pure Ultra, without its macros
+    UltraBackup {
+        /// Default: kone-pure-ultra-<unix time>.json
+        file: Option<PathBuf>,
     },
     /// Read single macro slots completely and print their raw bytes
     Slot {
@@ -184,6 +191,7 @@ fn main() -> Result<()> {
         }
         Command::Info => info(),
         Command::Backup { file, full } => backup(file, full),
+        Command::UltraBackup { file } => ultra_backup(file),
         Command::Slot { profile, slots } => print_slots(profile - 1, &slots),
         Command::Watch { dir } => watch(dir),
         Command::WriteMacro {
@@ -360,6 +368,43 @@ fn backup(file: Option<PathBuf>, full: bool) -> Result<()> {
     finish(&b, &file)
 }
 
+fn ultra_backup(file: Option<PathBuf>) -> Result<()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let file = file.unwrap_or_else(|| format!("kone-pure-ultra-{now}.json").into());
+    ensure!(!file.exists(), "{} already exists", file.display());
+
+    let device = hid::find_ultra()?;
+    print_device(&device);
+    let mut mouse = HidReports::open(&device.node)?;
+    let mut b = Backup::new(&device, now);
+    for what in [ultra::Direct::Info, ultra::Direct::ActiveProfile] {
+        let name = format!("{what:?}");
+        let result = ultra::direct(&mut mouse, what);
+        if let Some(data) = b.keep(&name, result) {
+            b.values.push(Value {
+                name,
+                data: Hex(data),
+            });
+        }
+    }
+    // If not even these work, it speaks another protocol than expected.
+    ensure!(b.complete, "nothing else was sent, and nothing was saved");
+    for index in 0..PROFILES {
+        let settings = ultra::block(&mut mouse, ultra::Block::Settings, index);
+        let settings = b.keep(&format!("profile {} settings", index + 1), settings);
+        let buttons = ultra::block(&mut mouse, ultra::Block::Buttons, index);
+        let buttons = b.keep(&format!("profile {} buttons", index + 1), buttons);
+        b.profiles.push(Profile {
+            index,
+            settings: settings.map(Hex),
+            buttons: buttons.map(Hex),
+        });
+    }
+    b.save(&file)?;
+    println!("Saved {}; macros are not included", file.display());
+    finish(&b, &file)
+}
+
 fn write_macro(profile: u8, slot: u8, file: &Path, dry_run: bool, check: bool) -> Result<()> {
     let content = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let mac = if content.starts_with(&[0x08]) {
@@ -485,8 +530,8 @@ fn restore_settings(profile: u8, saved: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn open_dock() -> Result<HidDock> {
-    HidDock::open(&hid::find_dock().context("no charging dock found")?)
+fn open_dock() -> Result<HidReports> {
+    HidReports::open(&hid::find_dock().context("no charging dock found")?)
 }
 
 fn show_dock() -> Result<()> {

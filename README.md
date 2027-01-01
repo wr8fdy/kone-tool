@@ -33,7 +33,8 @@ mouse is asleep, move it first.
     sudo udevadm control --reload
 
 Then replug the mouse, the receiver and the dock. If you installed an older copy
-of the rules, install them again: they didn't include the last two.
+of the rules, install them again: they didn't include the dock or the Kone Pure
+Ultra.
 
 ## Use
 
@@ -42,6 +43,7 @@ of the rules, install them again: they didn't include the last two.
     cargo run -- backup mine.json  # never overwrites a file
     cargo run -- show mine.json --events
     cargo run -- watch             # save macros as buttons are pressed
+    cargo run -- ultra-backup      # a Kone Pure Ultra, without its macros
 
 ## Macro files
 
@@ -186,6 +188,11 @@ didn't need the "software is running" flag for reading.
 The charging dock (`1e7d:2cb8` or `10f5:5019`) is a USB device of its own. Its
 lights are the 39-byte feature report 2, described by the first project above:
 see `lib/src/dock.rs`. Other reports, such as the factory reset, are never sent.
+
+The Kone Pure Ultra (`1e7d:2dd2`) speaks the protocol of the Kain 120, described in
+https://github.com/crt0512/rockcat-swarm. Seen on a real one with firmware 1.06:
+settings have 63 bytes, and the button table has 77, for nine inputs on two layers.
+It can only be backed up so far; the applet and the settings window ignore it.
 
 Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
 
