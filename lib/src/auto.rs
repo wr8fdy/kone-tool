@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::air::{Mouse, Transport};
-use crate::hid::{self, HidRaw};
+use crate::hid;
+use crate::mouse::{self, Mouse};
 use crate::protocol::PROFILES;
 use crate::windows::Windows;
 
@@ -115,7 +115,7 @@ pub fn run(rules: &Rules) -> Result<()> {
             let result = if target.is_none() && borrowed.is_none() {
                 Ok(None)
             } else {
-                open().and_then(|mut mouse| apply(&mut mouse, target, &mut borrowed))
+                open().and_then(|mut mouse| apply(mouse.as_mut(), target, &mut borrowed))
             };
             done = result.is_ok();
             match result {
@@ -146,29 +146,13 @@ struct Borrowed {
     now: u8,
 }
 
-/// What `apply` needs of a mouse.
-trait Profiles {
-    fn active_profile(&mut self) -> Result<u8>;
-    fn set_profile(&mut self, profile: u8) -> Result<bool>;
-}
-
-impl<T: Transport> Profiles for Mouse<T> {
-    fn active_profile(&mut self) -> Result<u8> {
-        Mouse::active_profile(self)
-    }
-
-    fn set_profile(&mut self, profile: u8) -> Result<bool> {
-        Mouse::set_profile(self, profile)
-    }
-}
-
 /// Returns the new profile if it had to be changed. Numbers are 1 to 5.
 fn apply(
-    mouse: &mut impl Profiles,
+    mouse: &mut dyn Mouse,
     target: Option<u8>,
     borrowed: &mut Option<Borrowed>,
 ) -> Result<Option<u8>> {
-    let active = mouse.active_profile()? + 1;
+    let active = mouse.state()?.profile + 1;
     let new = match (target, *borrowed) {
         (Some(p), _) => p,
         // Someone pressed the profile button in the meantime: respect that.
@@ -189,8 +173,8 @@ fn apply(
 
 /// The mouse is opened only for each switch, so that other kone-tool commands
 /// keep working.
-fn open() -> Result<Mouse<HidRaw>> {
-    Mouse::connect(HidRaw::open(&hid::find()?)?)
+fn open() -> Result<Box<dyn Mouse>> {
+    mouse::open(&hid::find()?)
 }
 
 /// Returns whether the profile had to be changed.
@@ -201,13 +185,34 @@ pub fn switch(profile: u8) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mouse::{Block, Progress, State};
 
     /// Only knows its active profile.
     struct Fake(u8);
 
-    impl Profiles for Fake {
-        fn active_profile(&mut self) -> Result<u8> {
-            Ok(self.0)
+    impl Mouse for Fake {
+        fn state(&mut self) -> Result<State> {
+            Ok(State {
+                profile: self.0,
+                enabled: 5,
+                battery: None,
+            })
+        }
+
+        fn read_block(&mut self, _: Block, _: u8) -> Result<Vec<u8>> {
+            unreachable!()
+        }
+
+        fn write_block(&mut self, _: Block, _: u8, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+
+        fn read_macro(&mut self, _: u8, _: u8, _: Progress) -> Result<Option<Vec<u8>>> {
+            unreachable!()
+        }
+
+        fn write_macro(&mut self, _: &[u8], _: Progress) -> Result<()> {
+            unreachable!()
         }
 
         fn set_profile(&mut self, profile: u8) -> Result<bool> {
@@ -239,7 +244,7 @@ mod tests {
         apply(&mut mouse, Some(1), &mut b).unwrap();
         mouse.set_profile(4).unwrap();
         assert_eq!(apply(&mut mouse, None, &mut b).unwrap(), None);
-        assert_eq!(mouse.active_profile().unwrap(), 4);
+        assert_eq!(mouse.0, 4);
         // Changed by hand, then back to the listed app.
         assert_eq!(apply(&mut mouse, Some(1), &mut b).unwrap(), Some(1));
         // Already right: nothing to bring back.

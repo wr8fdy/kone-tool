@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use crate::hid::Reports;
+
 use anyhow::{Result, bail, ensure};
 
 pub const LEN: usize = 39;
@@ -46,12 +48,6 @@ const EFFECT: usize = 0;
 const DELAY_BYTE: usize = 1;
 const BRIGHTNESS: usize = 2;
 const COLOUR: usize = 4;
-
-pub trait Transport {
-    fn get(&mut self, report: u8, len: usize) -> Result<Vec<u8>>;
-    fn set(&mut self, data: &[u8]) -> Result<()>;
-    fn wait(&mut self, time: Duration);
-}
 
 /// Only the known fields can be changed; everything else stays as it was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,13 +110,13 @@ impl Lights {
     }
 }
 
-pub fn read(dock: &mut impl Transport) -> Result<Lights> {
+pub fn read(dock: &mut impl Reports) -> Result<Lights> {
     Lights::new(dock.get(REPORT, LEN)?)
 }
 
 /// Writes the lights and reads them back. If anything goes wrong, the previous
 /// ones are written again.
-pub fn write(dock: &mut impl Transport, new: &Lights) -> Result<()> {
+pub fn write(dock: &mut impl Reports, new: &Lights) -> Result<()> {
     let before = read(dock)?;
     if before == *new {
         return Ok(());
@@ -139,7 +135,7 @@ pub fn write(dock: &mut impl Transport, new: &Lights) -> Result<()> {
     ))
 }
 
-fn try_write(dock: &mut impl Transport, lights: &Lights) -> Result<()> {
+fn try_write(dock: &mut impl Reports, lights: &Lights) -> Result<()> {
     dock.set(lights.bytes())?;
     finish(dock)?;
     ensure!(
@@ -149,7 +145,7 @@ fn try_write(dock: &mut impl Transport, lights: &Lights) -> Result<()> {
     Ok(())
 }
 
-fn finish(dock: &mut impl Transport) -> Result<()> {
+fn finish(dock: &mut impl Reports) -> Result<()> {
     for _ in 0..POLLS {
         dock.wait(DELAY);
         match dock.get(STATUS, STATUS_LEN)?.get(1) {
@@ -187,7 +183,7 @@ mod tests {
         }
     }
 
-    impl Transport for Fake {
+    impl Reports for Fake {
         fn get(&mut self, report: u8, len: usize) -> Result<Vec<u8>> {
             if report == REPORT {
                 assert_eq!(len, LEN);

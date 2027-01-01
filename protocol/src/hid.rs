@@ -10,7 +10,6 @@ use anyhow::{Context, Result, bail};
 
 use crate::PROFILES;
 use crate::air::{BUTTONS_LEN, REPORT_LEN, Report, Transport};
-use crate::dock;
 use crate::settings::STAGES;
 use crate::ultra;
 
@@ -64,6 +63,12 @@ impl Model {
             Self::Air => 15,
             Self::Ultra => 9,
         }
+    }
+
+    /// Whether the macro of any button can be read, and not only the one that was
+    /// started last.
+    pub fn tells_macros(self) -> bool {
+        self == Self::Ultra
     }
 
     /// The mouse that a button table of this length is from.
@@ -393,6 +398,26 @@ fn feature_ioctl(file: &File, nr: u32, report: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+pub trait Reports {
+    fn get(&mut self, report: u8, len: usize) -> Result<Vec<u8>>;
+    fn set(&mut self, data: &[u8]) -> Result<()>;
+    fn wait(&mut self, time: Duration);
+}
+
+impl<R: Reports + ?Sized> Reports for &mut R {
+    fn get(&mut self, report: u8, len: usize) -> Result<Vec<u8>> {
+        (**self).get(report, len)
+    }
+
+    fn set(&mut self, data: &[u8]) -> Result<()> {
+        (**self).set(data)
+    }
+
+    fn wait(&mut self, time: Duration) {
+        (**self).wait(time);
+    }
+}
+
 /// A device whose feature reports each hold something else: the charging dock,
 /// or the Kone Pure Ultra.
 pub struct HidReports(File);
@@ -403,7 +428,7 @@ impl HidReports {
     }
 }
 
-impl dock::Transport for HidReports {
+impl Reports for HidReports {
     fn get(&mut self, report: u8, len: usize) -> Result<Vec<u8>> {
         let mut data = vec![0; len];
         data[0] = report;

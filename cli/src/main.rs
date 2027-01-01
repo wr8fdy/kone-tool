@@ -7,12 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
-use kone::air::{Direct, Mouse, SLOTS};
+use kone::air::{Air, Direct, SLOTS};
 use kone::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
 use kone::decode::{self, Macro};
 use kone::dock::{self, Lights};
 use kone::hid::{self, HidRaw, HidReports};
 use kone::library::{Backups, OnMouse};
+use kone::mouse::Block;
 use kone::protocol::{self, PROFILES};
 use kone::settings::Settings;
 use kone::{actions, auto, timers, ultra, windows};
@@ -264,7 +265,7 @@ fn apps(follow: bool) -> Result<()> {
 fn info() -> Result<()> {
     let device = hid::find()?;
     print_device(&device);
-    let mut mouse = Mouse::connect(HidRaw::open(&device)?)?;
+    let mut mouse = Air::connect(HidRaw::open(&device)?)?;
     let state = mouse.read(Direct::ActiveProfile)?;
     println!("Active profile: {} of {}", state[0] + 1, state[1]);
     let status = mouse.read(Direct::Status)?;
@@ -279,7 +280,7 @@ fn info() -> Result<()> {
 
 fn print_slots(profile: u8, slots: &[u8]) -> Result<()> {
     let device = hid::find()?;
-    let mut mouse = Mouse::connect(HidRaw::open(&device)?)?;
+    let mut mouse = Air::connect(HidRaw::open(&device)?)?;
     for &slot in slots {
         let data = mouse.macro_slot(profile, slot)?;
         let used = data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
@@ -305,7 +306,7 @@ fn backup(file: Option<PathBuf>, full: bool) -> Result<()> {
 
     let device = hid::find()?;
     print_device(&device);
-    let mut mouse = Mouse::connect(HidRaw::open(&device)?)?;
+    let mut mouse = Air::connect(HidRaw::open(&device)?)?;
     let mut b = Backup::new(&device, now);
 
     println!("Reading profiles...");
@@ -396,9 +397,9 @@ fn ultra_backup(file: Option<PathBuf>) -> Result<()> {
     // If not even these work, it speaks another protocol than expected.
     ensure!(b.complete, "nothing else was sent, and nothing was saved");
     for index in 0..PROFILES {
-        let settings = ultra::block(&mut mouse, ultra::Block::Settings, index);
+        let settings = ultra::block(&mut mouse, Block::Settings, index);
         let settings = b.keep(&format!("profile {} settings", index + 1), settings);
-        let buttons = ultra::block(&mut mouse, ultra::Block::Buttons, index);
+        let buttons = ultra::block(&mut mouse, Block::Buttons, index);
         let buttons = b.keep(&format!("profile {} buttons", index + 1), buttons);
         b.profiles.push(Profile {
             index,
@@ -427,7 +428,7 @@ fn write_macro(profile: u8, slot: u8, file: &Path, dry_run: bool, check: bool) -
     if dry_run {
         return Ok(());
     }
-    let mut mouse = Mouse::connect(HidRaw::open(&hid::find()?)?)?;
+    let mut mouse = Air::connect(HidRaw::open(&hid::find()?)?)?;
     let place = format!("profile {}, {}", profile + 1, decode::slot_name(slot));
     if check {
         ensure!(
@@ -525,7 +526,7 @@ fn saved_block(file: &Path, profile: u8, part: fn(&Profile) -> Option<&Hex>) -> 
 fn restore_settings(profile: u8, saved: Vec<u8>) -> Result<()> {
     let new = Settings::new(saved)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let mut mouse = Mouse::connect(HidRaw::open(&hid::find()?)?)?;
+    let mut mouse = Air::connect(HidRaw::open(&hid::find()?)?)?;
     let before = mouse.settings(profile)?;
     if before == new.bytes() {
         println!("Same settings as before; nothing was written.");
@@ -583,7 +584,7 @@ fn restore_dock(file: &Path) -> Result<()> {
 fn change_buttons(profile: u8, change: impl Fn(&[u8]) -> Result<Vec<u8>>) -> Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let device = hid::find()?;
-    let mut mouse = Mouse::connect(HidRaw::open(&device)?)?;
+    let mut mouse = Air::connect(HidRaw::open(&device)?)?;
     let before = mouse.buttons(profile)?;
     let new = change(&before)?;
 
@@ -615,7 +616,7 @@ fn watch(dir: Option<PathBuf>) -> Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let dir = dir.unwrap_or_else(|| format!("macros-{now}").into());
     let device = hid::find()?;
-    let mut mouse = Mouse::connect(HidRaw::open(&device)?)?;
+    let mut mouse = Air::connect(HidRaw::open(&device)?)?;
     DirBuilder::new()
         .mode(0o700)
         .create(&dir)
@@ -673,7 +674,7 @@ fn watch(dir: Option<PathBuf>) -> Result<()> {
 
 /// Reads a slot, or only compares it if an earlier slot had the same macro.
 fn read_macro(
-    mouse: &mut Mouse<HidRaw>,
+    mouse: &mut Air<HidRaw>,
     known: &[MacroRecord],
     profile: u8,
     slot: u8,

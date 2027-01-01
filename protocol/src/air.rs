@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::decode::Macro;
+use crate::mouse::{Asleep, Block, Mouse, Progress, State};
 use crate::settings::Settings;
 use crate::{MACRO_LEN, PROFILES, check_block, checksum_ok};
 
@@ -82,21 +84,6 @@ impl fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
-/// The receiver is there, but no mouse is connected to it.
-#[derive(Debug)]
-pub struct Asleep;
-
-impl fmt::Display for Asleep {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(
-            "the receiver can't reach the mouse; it may be asleep, switched off or too far away. \
-             Move it and try again",
-        )
-    }
-}
-
-impl std::error::Error for Asleep {}
-
 fn request(target: u8, command: u8, operation: u8, payload: &[u8]) -> Report {
     let mut r = [0; REPORT_LEN];
     r[..5].copy_from_slice(&[REPORT_ID, target, command, operation, payload.len() as u8]);
@@ -118,13 +105,13 @@ fn parse(report: &Report, target: u8, command: u8) -> Result<Vec<u8>> {
     Ok(report[5..5 + len].to_vec())
 }
 
-pub struct Mouse<T: Transport> {
+pub struct Air<T: Transport> {
     transport: T,
     target: u8,
     session: bool,
 }
 
-impl<T: Transport> Mouse<T> {
+impl<T: Transport> Air<T> {
     /// Checks that the mouse speaks this protocol using plain reads only.
     ///
     /// If it understands the request but refuses it, a configuration session
@@ -319,7 +306,7 @@ impl<T: Transport> Mouse<T> {
     }
 }
 
-impl<T: Transport> Mouse<T> {
+impl<T: Transport> Air<T> {
     /// Replaces the button table of one profile and reads it back.
     ///
     /// If anything goes wrong the previous table is written again. Returns
@@ -488,7 +475,66 @@ impl<T: Transport> Mouse<T> {
     }
 }
 
-impl<T: Transport> Drop for Mouse<T> {
+impl<T: Transport> Mouse for Air<T> {
+    fn state(&mut self) -> Result<State> {
+        // `connect` has checked that this holds the profile and their number.
+        let profiles = self.read(Direct::ActiveProfile)?;
+        let status = self.read(Direct::Status)?;
+        Ok(State {
+            profile: profiles[0],
+            enabled: profiles[1],
+            battery: status.get(2).copied().filter(|b| *b <= 100),
+        })
+    }
+
+    fn set_profile(&mut self, profile: u8) -> Result<bool> {
+        Air::set_profile(self, profile)
+    }
+
+    fn read_block(&mut self, block: Block, profile: u8) -> Result<Vec<u8>> {
+        match block {
+            Block::Buttons => self.buttons(profile),
+            Block::Settings => self.settings(profile),
+            Block::LiftOff => Ok(vec![self.lift_off()?]),
+        }
+    }
+
+    fn write_block(&mut self, block: Block, profile: u8, new: &[u8]) -> Result<()> {
+        match block {
+            Block::Buttons => self.write_buttons(profile, new).map(drop),
+            Block::Settings => {
+                let new = Settings::new(new.to_vec())?;
+                self.write_settings(profile, &new).map(drop)
+            }
+            Block::LiftOff => self.set_lift_off(*new.first().context("no lift-off height")?),
+        }
+    }
+
+    fn read_macro(&mut self, profile: u8, slot: u8, progress: Progress) -> Result<Option<Vec<u8>>> {
+        self.macro_slot_with(profile, slot, progress).map(Some)
+    }
+
+    fn write_macro(&mut self, data: &[u8], progress: Progress) -> Result<()> {
+        self.write_macro_with(data, progress)
+    }
+
+    fn last_macro(&mut self, progress: Progress) -> Result<Vec<u8>> {
+        // The place asked for makes no difference, and the record names its own.
+        let data = self.macro_slot_with(0, 0, progress)?;
+        ensure!(
+            self.macro_matches(0, 0, &data)?,
+            "another macro was started meanwhile; try again"
+        );
+        let lost = Macro::decode(&data).is_ok_and(|m| m.header_lost);
+        ensure!(
+            !lost,
+            "start the macro with its button first, then try again"
+        );
+        Ok(data)
+    }
+}
+
+impl<T: Transport> Drop for Air<T> {
     fn drop(&mut self) {
         if self.session
             && let Err(e) = self.set_session(false)
@@ -656,7 +702,7 @@ mod tests {
     #[test]
     fn works_through_the_receiver() {
         let log = Rc::default();
-        let mut m = Mouse::connect(Fake {
+        let mut m = Air::connect(Fake {
             receiver: true,
             needs_session: true,
             busy: 2,
@@ -679,7 +725,7 @@ mod tests {
     #[test]
     fn leaves_a_sleeping_mouse_alone() {
         let log = Rc::default();
-        let error = Mouse::connect(Fake {
+        let error = Air::connect(Fake {
             receiver: true,
             asleep: true,
             log: Rc::clone(&log),
@@ -693,7 +739,7 @@ mod tests {
 
     #[test]
     fn reads_blocks_and_macros() {
-        let mut m = Mouse::connect(Fake::default()).unwrap();
+        let mut m = Air::connect(Fake::default()).unwrap();
         let empty = m.macro_slot(0, 0).unwrap();
         assert_eq!((empty.len(), &empty[..2]), (MACRO_LEN, &[0xaa, 0x55][..]));
         let expected: Vec<u8> = (0..MACRO_LEN).map(|i| i as u8 | 1).collect();
@@ -707,7 +753,7 @@ mod tests {
 
     #[test]
     fn writes_one_button_and_leaves_the_rest() {
-        let mut m = Mouse::connect(Fake::default()).unwrap();
+        let mut m = Air::connect(Fake::default()).unwrap();
         let before = m.buttons(4).unwrap();
         let new = with_button(&before, 25, TOGGLE);
         assert_eq!(m.write_buttons(4, &new).unwrap(), before);
@@ -723,7 +769,7 @@ mod tests {
     #[test]
     fn failed_writes_are_rolled_back() {
         for (corrupt, refuse) in [(1, 0), (0, 1)] {
-            let mut m = Mouse::connect(Fake {
+            let mut m = Air::connect(Fake {
                 corrupt,
                 refuse,
                 ..Default::default()
@@ -740,7 +786,7 @@ mod tests {
 
     #[test]
     fn writes_settings_or_rolls_them_back() {
-        let mut m = Mouse::connect(Fake::default()).unwrap();
+        let mut m = Air::connect(Fake::default()).unwrap();
         let mut new = settings(4);
         new.set_rate(1);
         new.set_light(5, [1, 2, 3]);
@@ -749,7 +795,7 @@ mod tests {
         assert_eq!(m.settings(3).unwrap(), settings(3).bytes());
         assert!(m.write_settings(3, &new).is_err(), "of another profile");
 
-        let mut m = Mouse::connect(Fake {
+        let mut m = Air::connect(Fake {
             corrupt: 1,
             ..Default::default()
         })
@@ -761,7 +807,7 @@ mod tests {
 
     #[test]
     fn sets_the_lift_off_height_only() {
-        let mut m = Mouse::connect(Fake::default()).unwrap();
+        let mut m = Air::connect(Fake::default()).unwrap();
         m.set_lift_off(0).unwrap();
         assert_eq!(m.transport.writes, 0, "already set");
         m.set_lift_off(1).unwrap();
@@ -774,7 +820,7 @@ mod tests {
 
     #[test]
     fn says_so_when_rollback_fails() {
-        let mut m = Mouse::connect(Fake {
+        let mut m = Air::connect(Fake {
             corrupt: 1000,
             ..Default::default()
         })
@@ -786,7 +832,7 @@ mod tests {
 
     #[test]
     fn refuses_bad_tables_without_writing() {
-        let mut m = Mouse::connect(Fake::default()).unwrap();
+        let mut m = Air::connect(Fake::default()).unwrap();
         let mut bad = empty_buttons(4);
         bad[50] = 1; // checksum no longer matches
         assert!(m.write_buttons(4, &bad).is_err());
@@ -800,7 +846,7 @@ mod tests {
         let mut data = vec![0; MACRO_LEN];
         data[..5].copy_from_slice(&[0x08, 0x13, 0x04, 4, 25]);
         set_checksum(&mut data);
-        let mut m = Mouse::connect(Fake::default()).unwrap();
+        let mut m = Air::connect(Fake::default()).unwrap();
         let mut parts = Vec::new();
         m.write_macro_with(&data, |p| parts.push(p)).unwrap();
         assert_eq!((parts.len(), parts.last()), (42, Some(&1.0)));
@@ -808,7 +854,7 @@ mod tests {
         assert_eq!(m.macro_slot_with(4, 25, |p| parts.push(p)).unwrap(), data);
         assert_eq!((parts.len(), parts.last()), (42, Some(&1.0)));
         assert!(parts.is_sorted());
-        let mut m = Mouse::connect(Fake {
+        let mut m = Air::connect(Fake {
             corrupt: 1,
             ..Default::default()
         })
@@ -822,7 +868,7 @@ mod tests {
 
     #[test]
     fn switches_profile_only_when_needed() {
-        let mut m = Mouse::connect(Fake::default()).unwrap();
+        let mut m = Air::connect(Fake::default()).unwrap();
         assert!(!m.set_profile(2).unwrap());
         assert_eq!(m.transport.writes, 0);
         assert!(m.set_profile(0).unwrap());
@@ -839,7 +885,7 @@ mod tests {
             log: Rc::clone(&log),
             ..Default::default()
         };
-        assert!(Mouse::connect(fake).is_err());
+        assert!(Air::connect(fake).is_err());
         let log = log.borrow();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0][3], OP_READ);
@@ -851,8 +897,8 @@ mod tests {
             busy,
             ..Default::default()
         };
-        assert!(!Mouse::connect(fake(2)).unwrap().used_session());
-        assert!(Mouse::connect(fake(100)).is_err());
+        assert!(!Air::connect(fake(2)).unwrap().used_session());
+        assert!(Air::connect(fake(100)).is_err());
     }
 
     #[test]
@@ -863,7 +909,7 @@ mod tests {
             log: Rc::clone(&log),
             ..Default::default()
         };
-        assert!(Mouse::connect(fake).unwrap().used_session());
+        assert!(Air::connect(fake).unwrap().used_session());
         let log = log.borrow();
         let last = log.last().unwrap();
         assert_eq!(last[2..9], [CMD_SESSION, OP_SELECT, 4, 0, 0, 0, 0xff]);
@@ -872,7 +918,7 @@ mod tests {
     #[test]
     fn selectors_never_carry_more_than_an_address() {
         let log = Rc::default();
-        let mut m = Mouse::connect(Fake {
+        let mut m = Air::connect(Fake {
             log: Rc::clone(&log),
             ..Default::default()
         })
@@ -893,10 +939,41 @@ mod tests {
 
     #[test]
     fn refuses_settings_of_the_ultra() {
-        let mut mouse = Mouse::connect(Fake::default()).unwrap();
+        let mut mouse = Air::connect(Fake::default()).unwrap();
         let data = crate::samples::ultra_settings();
         let settings = Settings::new(data).unwrap();
         let error = mouse.write_settings(2, &settings).unwrap_err();
         assert!(error.to_string().contains("another mouse"));
+    }
+
+    #[test]
+    fn works_as_any_mouse() {
+        let mut mouse: Box<dyn Mouse> = Box::new(Air::connect(Fake::default()).unwrap());
+        let state = mouse.state().unwrap();
+        assert_eq!(
+            (state.profile, state.enabled, state.battery),
+            (2, 5, Some(1))
+        );
+        assert!(mouse.set_profile(3).unwrap() && !mouse.set_profile(3).unwrap());
+        mouse.write_block(Block::LiftOff, 0, &[1]).unwrap();
+        assert_eq!(mouse.read_block(Block::LiftOff, 0).unwrap(), [1]);
+        assert!(mouse.write_block(Block::LiftOff, 0, &[]).is_err());
+        let table = mouse.read_block(Block::Buttons, 4).unwrap();
+        let new = with_button(&table, 0, [0, 0, 1, 1]);
+        mouse.write_block(Block::Buttons, 4, &new).unwrap();
+        assert_eq!(mouse.read_block(Block::Buttons, 4).unwrap(), new);
+        let ultra = crate::samples::ultra_settings();
+        assert!(mouse.write_block(Block::Settings, 2, &ultra).is_err());
+
+        let error = mouse.last_macro(&mut |_| {}).unwrap_err().to_string();
+        assert!(error.contains("start the macro"), "{error}");
+        let mut data = vec![0; MACRO_LEN];
+        data[..5].copy_from_slice(&[8, 0x13, 4, 2, 7]);
+        set_checksum(&mut data);
+        let mut done = 0.0;
+        mouse.write_macro(&data, &mut |part| done = part).unwrap();
+        assert!((done - 1.0).abs() < 0.001);
+        assert_eq!(mouse.last_macro(&mut |_| {}).unwrap(), data);
+        assert_eq!(mouse.read_macro(0, 0, &mut |_| {}).unwrap(), Some(data));
     }
 }

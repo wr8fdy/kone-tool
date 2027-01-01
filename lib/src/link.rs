@@ -8,16 +8,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, ensure};
 
 use crate::actions::{Record, has_left_click};
-use crate::air::{Asleep, Direct, Mouse};
 use crate::backup;
-use crate::decode::{Macro, macro_trigger, record};
+use crate::decode::macro_trigger;
 use crate::dock::{self, Lights};
-use crate::hid::{self, DeviceInfo, Event, Events, HidRaw, HidReports, Model};
+use crate::hid::{self, Event, Events, HidReports, Model};
 use crate::library;
+use crate::mouse::{self, Asleep, Mouse};
+pub use crate::mouse::{Block, State};
 use crate::notice;
 use crate::protocol::with_button;
 use crate::settings;
-use crate::ultra;
 
 /// The mouse announces its own profile button, but not a switch made by
 /// another program, and not the battery level.
@@ -28,16 +28,6 @@ const RETRY: Duration = Duration::from_secs(2);
 /// Between two requests, so that another program gets its turn. The panel runs
 /// one applet for each screen, and all of them start at once.
 const TURN: Duration = Duration::from_millis(120);
-
-/// What is read and written as one piece.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Block {
-    Buttons,
-    /// Sensor and lights.
-    Settings,
-    /// One byte, for the whole mouse; the profile makes no difference.
-    LiftOff,
-}
 
 /// Profiles are counted from 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,13 +134,6 @@ pub enum Update {
     DockWritten(Lights),
     DockFailed(String),
     NoDock,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct State {
-    pub profile: u8,
-    pub enabled: u8,
-    pub battery: Option<u8>,
 }
 
 /// Which mouse is shown. Both threads send what they learn about it only while
@@ -309,12 +292,11 @@ fn work(
             continue;
         }
         let only_looking = command == Command::Refresh;
-        let result = hid::find_model(model).and_then(|device| match model {
-            Model::Air => run(&device, command, send),
-            Model::Ultra => {
-                let mut mouse = HidReports::open(&device.node)?;
-                run_ultra(&mut mouse, command, send, save_backup)
-            }
+        // Only for this one command, so that other programs can use the mouse.
+        let result = hid::find_model(model).and_then(|device| {
+            let mut mouse = mouse::open(&device)?;
+            let save = |what: &str, profile, data: &[u8]| save_backup(model, what, profile, data);
+            run(mouse.as_mut(), model, command, send, save)
         });
         if let Ok(Update::Written(Block::Settings, profile, _)) = result {
             notice::settings_written(model, profile);
@@ -334,24 +316,26 @@ fn work(
     }
 }
 
-fn run_ultra(
-    mouse: &mut impl dock::Transport,
+/// `save` gets what it is, the profile, and the data to back up.
+fn run(
+    mouse: &mut dyn Mouse,
+    model: Model,
     command: Command,
     send: &impl Fn(Update) -> bool,
     save: impl Fn(&str, u8, &[u8]) -> Result<()>,
 ) -> Result<Update> {
-    let kind = |block| match block {
-        Block::Buttons => Ok(ultra::Block::Buttons),
-        Block::Settings => Ok(ultra::Block::Settings),
-        Block::LiftOff => anyhow::bail!("the lift-off distance of this mouse isn't known"),
+    let progress = &mut |part| {
+        send(Update::Progress(part));
     };
     match command {
         Command::Refresh | Command::Choose(_) => {}
-        Command::Switch(profile) => ultra::set_profile(mouse, profile)?,
+        Command::Switch(profile) => {
+            mouse.set_profile(profile)?;
+        }
         Command::Read(block, profile) => {
-            let data = ultra::block(mouse, kind(block)?, profile)?;
+            let data = mouse.read_block(block, profile)?;
             if block == Block::Buttons {
-                send_macros(mouse, profile, &data, send);
+                send_macros(mouse, model, profile, &data, send);
             }
             return Ok(Update::Data(block, profile, data));
         }
@@ -361,77 +345,87 @@ fn run_ultra(
             old,
             new,
         } => {
-            let kind = kind(block)?;
-            let now = ultra::block(mouse, kind, profile)?;
+            let now = mouse.read_block(block, profile)?;
             let new = if block == Block::Settings {
                 settings::merge(&now, &old, &new)?.bytes().to_vec()
             } else {
                 if now != old {
                     send(Update::Data(block, profile, now));
-                    anyhow::bail!("{}", changed_meanwhile(profile));
+                    anyhow::bail!("{}", changed_meanwhile(block, profile));
                 }
                 new
             };
-            save(&format!("ultra-{kind:?}").to_lowercase(), profile, &now)?;
-            ultra::write(mouse, kind, profile, &new)?;
+            match block {
+                Block::Buttons => save("buttons", profile, &now)?,
+                Block::Settings => save("settings", profile, &now)?,
+                Block::LiftOff => {}
+            }
+            mouse.write_block(block, profile, &new)?;
             if block == Block::Buttons {
-                send_macros(mouse, profile, &new, send);
+                send_macros(mouse, model, profile, &new, send);
             }
             return Ok(Update::Written(block, profile, new));
         }
         Command::WriteMacro { data, button } => {
             let (profile, slot) = library::place(&data).context("not a macro")?;
-            let old = ultra::block(mouse, ultra::Block::Buttons, profile)?;
-            let held = ultra::read_macro(mouse, profile, slot)?;
+            let old = mouse.read_block(Block::Buttons, profile)?;
             let new = with_button(&old, slot, button);
             ensure!(
                 has_left_click(&new),
                 "that button is the only left click of profile {}",
                 profile + 1
             );
-            if let Some(held) = held.filter(|held| *held != data) {
-                save(&format!("ultra-macro{slot}"), profile, &held)?;
+            if model.tells_macros()
+                && let Some(held) = mouse.read_macro(profile, slot, progress)?
+                && held != data
+            {
+                save(&format!("macro{slot}"), profile, &held)?;
             }
-            ultra::write_macro(mouse, &data)?;
+            mouse.write_macro(&data, progress)?;
             if new != old {
-                save("ultra-buttons", profile, &old)?;
-                ultra::write(mouse, ultra::Block::Buttons, profile, &new)
+                save("buttons", profile, &old)?;
+                mouse
+                    .write_block(Block::Buttons, profile, &new)
                     .context("the macro is written, but its button wasn't changed")?;
                 send(Update::Data(Block::Buttons, profile, new));
             }
             return Ok(Update::MacroWritten);
         }
+        Command::ReadMacro => return Ok(Update::MacroRead(mouse.last_macro(progress)?)),
         Command::CheckMacro(data) => {
             let (profile, slot) = library::place(&data).context("not a macro")?;
-            let held = ultra::read_macro(mouse, profile, slot)?;
+            let held = mouse.read_macro(profile, slot, progress)?;
             return Ok(Update::MacroChecked(held == Some(data)));
         }
-        Command::ReadMacro => anyhow::bail!("this mouse shows its macros by itself"),
         Command::ReadDock | Command::WriteDock { .. } => unreachable!("see `work`"),
     }
-    let (profile, enabled) = ultra::active_profile(mouse)?;
-    Ok(Update::State(State {
-        profile,
-        enabled,
-        battery: None,
-    }))
+    Ok(Update::State(mouse.state()?))
 }
 
-/// Without the ones that can't be read: they only cost a name.
+/// If the mouse can tell. Leaves out the ones that can't be read: they only
+/// cost a name.
 fn send_macros(
-    mouse: &mut impl dock::Transport,
+    mouse: &mut dyn Mouse,
+    model: Model,
     profile: u8,
     table: &[u8],
     send: &impl Fn(Update) -> bool,
 ) {
-    for slot in (0..2 * Model::Ultra.inputs()).filter(|&s| macro_trigger(table, s).is_some()) {
-        if let Ok(held) = ultra::read_macro(mouse, profile, slot) {
+    if !model.tells_macros() {
+        return;
+    }
+    for slot in (0..2 * model.inputs()).filter(|&s| macro_trigger(table, s).is_some()) {
+        if let Ok(held) = mouse.read_macro(profile, slot, &mut |_| {}) {
             send(Update::Macro(profile, slot, held));
         }
     }
 }
 
-fn changed_meanwhile(profile: u8) -> String {
+fn changed_meanwhile(block: Block, profile: u8) -> String {
+    if block == Block::LiftOff {
+        return "another program changed the lift-off distance, so it wasn't saved; try again"
+            .into();
+    }
     format!(
         "another program changed profile {}, so nothing was saved; check it and try again",
         profile + 1
@@ -466,123 +460,12 @@ fn run_dock(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> 
     Ok(Update::DockWritten(new))
 }
 
-/// Opens the mouse only for this one command, so other programs can use it.
-fn run(device: &DeviceInfo, command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
-    let mut mouse = Mouse::connect(HidRaw::open(device)?)?;
-    let progress = |part| {
-        send(Update::Progress(part));
+fn save_backup(model: Model, what: &str, profile: u8, data: &[u8]) -> Result<()> {
+    let mark = match model {
+        Model::Air => "",
+        Model::Ultra => "ultra-",
     };
-    match command {
-        Command::Refresh | Command::Choose(_) => {}
-        Command::Switch(profile) => {
-            mouse.set_profile(profile)?;
-        }
-        Command::Read(block, profile) => {
-            let data = match block {
-                Block::Buttons => mouse.buttons(profile)?,
-                Block::Settings => mouse.settings(profile)?,
-                Block::LiftOff => vec![mouse.lift_off()?],
-            };
-            return Ok(Update::Data(block, profile, data));
-        }
-        Command::Write {
-            block: Block::LiftOff,
-            profile,
-            old,
-            new,
-        } => {
-            let height = *new.first().context("no lift-off height")?;
-            let now = vec![mouse.lift_off()?];
-            if now != old {
-                send(Update::Data(Block::LiftOff, profile, now));
-                anyhow::bail!(
-                    "another program changed the lift-off distance, so it wasn't saved; try again"
-                );
-            }
-            mouse.set_lift_off(height)?;
-            return Ok(Update::Written(Block::LiftOff, profile, new));
-        }
-        Command::Write {
-            block: Block::Settings,
-            profile,
-            old,
-            new,
-        } => {
-            let now = mouse.settings(profile)?;
-            let new = settings::merge(&now, &old, &new)?;
-            save_backup("settings", profile, &now)?;
-            mouse.write_settings(profile, &new)?;
-            let data = new.bytes().to_vec();
-            return Ok(Update::Written(Block::Settings, profile, data));
-        }
-        Command::Write {
-            block: Block::Buttons,
-            profile,
-            old,
-            new,
-        } => {
-            let now = mouse.buttons(profile)?;
-            if now != old {
-                send(Update::Data(Block::Buttons, profile, now));
-                anyhow::bail!("{}", changed_meanwhile(profile));
-            }
-            save_backup("buttons", profile, &now)?;
-            mouse.write_buttons(profile, &new)?;
-            return Ok(Update::Written(Block::Buttons, profile, new));
-        }
-        Command::WriteMacro { data, button } => {
-            ensure!(data.len() > 4, "not a macro");
-            let (profile, slot) = (data[3], data[4]);
-            let old = mouse.buttons(profile)?;
-            let new = with_button(&old, slot, button);
-            ensure!(
-                has_left_click(&new),
-                "that button is the only left click of profile {}",
-                profile + 1
-            );
-            mouse.write_macro_with(&data, progress)?;
-            if record(&old, slot) != button {
-                save_backup("buttons", profile, &old)?;
-                mouse
-                    .write_buttons(profile, &new)
-                    .context("the macro is written, but its button wasn't changed")?;
-                send(Update::Data(Block::Buttons, profile, new));
-            }
-            return Ok(Update::MacroWritten);
-        }
-        Command::ReadMacro => {
-            // The place asked for makes no difference, and the record names its own.
-            let data = mouse.macro_slot_with(0, 0, progress)?;
-            ensure!(
-                mouse.macro_matches(0, 0, &data)?,
-                "another macro was started meanwhile; try again"
-            );
-            let lost = Macro::decode(&data).is_ok_and(|m| m.header_lost);
-            ensure!(
-                !lost,
-                "start the macro with its button first, then try again"
-            );
-            return Ok(Update::MacroRead(data));
-        }
-        Command::CheckMacro(data) => {
-            ensure!(data.len() > 4, "not a macro");
-            let held = mouse.macro_slot_with(data[3], data[4], progress)?;
-            return Ok(Update::MacroChecked(held == data));
-        }
-        Command::ReadDock | Command::WriteDock { .. } => unreachable!("see `work`"),
-    }
-    // `connect` has checked that this holds the profile and their number.
-    let profiles = mouse.read(Direct::ActiveProfile)?;
-    let status = mouse.read(Direct::Status)?;
-    Ok(Update::State(State {
-        profile: profiles[0],
-        enabled: profiles[1],
-        battery: status.get(2).copied().filter(|b| *b <= 100),
-    }))
-}
-
-fn save_backup(what: &str, profile: u8, data: &[u8]) -> Result<()> {
-    save_file(&format!("{what}-profile{}", profile + 1), data)
+    save_file(&format!("{mark}{what}-profile{}", profile + 1), data)
 }
 
 fn save_file(name: &str, data: &[u8]) -> Result<()> {
@@ -596,6 +479,7 @@ fn save_file(name: &str, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ultra;
     use Model::{Air, Ultra};
 
     fn shown(chosen: Option<Model>) -> Shown {
@@ -634,7 +518,7 @@ mod tests {
     /// Holds one record of the Ultra and its active profile.
     struct Holding(Vec<u8>, u8);
 
-    impl dock::Transport for Holding {
+    impl hid::Reports for Holding {
         fn get(&mut self, report: u8, _: usize) -> Result<Vec<u8>> {
             Ok(match report {
                 4 => vec![4, 1, 0, 0],
@@ -661,12 +545,18 @@ mod tests {
         let mut mouse = Holding(held.clone(), 0);
         let saved = std::cell::RefCell::new(Vec::new());
         let mut run = |command| {
-            run_ultra(&mut mouse, command, &|_| true, |what, profile, data| {
-                saved
-                    .borrow_mut()
-                    .push((what.to_owned(), profile, data.to_vec()));
-                Ok(())
-            })
+            run(
+                &mut ultra::Ultra(&mut mouse),
+                Model::Ultra,
+                command,
+                &|_| true,
+                |what, profile, data| {
+                    saved
+                        .borrow_mut()
+                        .push((what.to_owned(), profile, data.to_vec()));
+                    Ok(())
+                },
+            )
         };
         let state = run(Command::Switch(3)).unwrap();
         assert!(matches!(state, Update::State(State { profile: 3, .. })));
@@ -685,7 +575,7 @@ mod tests {
             panic!("not written")
         };
         assert_eq!(data, new.bytes());
-        assert_eq!(saved.take(), [("ultra-settings".to_owned(), 2, held)]);
+        assert_eq!(saved.take(), [("settings".to_owned(), 2, held)]);
         assert_eq!(mouse.0, data);
 
         // Buttons that changed meanwhile are left alone.
@@ -699,14 +589,20 @@ mod tests {
             old: with_button(&now, 1, [0, 0, 2, 1]),
             new: with_button(&now, 2, [0, 0, 3, 1]),
         };
-        let failed = run_ultra(&mut mouse, command, &|_| true, |_, _, _| Ok(()));
+        let failed = super::run(
+            &mut ultra::Ultra(&mut mouse),
+            Model::Ultra,
+            command,
+            &|_| true,
+            |_, _, _| Ok(()),
+        );
         assert!(failed.is_err() && mouse.0 == now);
     }
 
     /// Holds the buttons of profile 3 and one macro.
     struct WithMacro(Vec<u8>, Vec<u8>);
 
-    impl dock::Transport for WithMacro {
+    impl hid::Reports for WithMacro {
         fn get(&mut self, report: u8, _: usize) -> Result<Vec<u8>> {
             Ok(match report {
                 4 => vec![4, 1, 0, 0],
@@ -750,10 +646,16 @@ mod tests {
                 sent.borrow_mut().push(u);
                 true
             };
-            run_ultra(&mut mouse, command, &send, |what, _, _| {
-                saved.borrow_mut().push(what.to_owned());
-                Ok(())
-            })
+            run(
+                &mut ultra::Ultra(&mut mouse),
+                Model::Ultra,
+                command,
+                &send,
+                |what, _, _| {
+                    saved.borrow_mut().push(what.to_owned());
+                    Ok(())
+                },
+            )
         };
         let write = |data: &[u8], button| Command::WriteMacro {
             data: data.to_vec(),
@@ -761,7 +663,7 @@ mod tests {
         };
         let done = run(write(&data, MACRO_ONCE)).unwrap();
         assert!(matches!(done, Update::MacroWritten));
-        assert_eq!(saved.take(), ["ultra-buttons"], "there was no macro before");
+        assert_eq!(saved.take(), ["buttons"], "there was no macro before");
         let [Update::Data(Block::Buttons, 2, new)] = &sent.take()[..] else {
             panic!("no buttons")
         };
@@ -773,7 +675,7 @@ mod tests {
         };
         let other = other.build().unwrap().encode(2, 8).unwrap();
         run(write(&other, MACRO_ONCE)).unwrap();
-        assert_eq!(saved.take(), ["ultra-macro8"]);
+        assert_eq!(saved.take(), ["macro8"]);
 
         run(Command::Read(Block::Buttons, 2)).unwrap();
         let [Update::Macro(2, 8, Some(held))] = &sent.take()[..] else {
@@ -787,8 +689,9 @@ mod tests {
         left[4] = 0;
         crate::protocol::set_checksum(&mut left);
         mouse.1 = left.clone();
-        let failed = run_ultra(
-            &mut mouse,
+        let failed = super::run(
+            &mut ultra::Ultra(&mut mouse),
+            Model::Ultra,
             write(&left, MACRO_ONCE),
             &|_| true,
             |_, _, _| Ok(()),
@@ -827,5 +730,103 @@ mod tests {
         }
         // A minute is both the usual and the longest wait.
         assert_eq!(waits, [2, 4, 8, 16, 32, 60, 2, 60, 2]);
+    }
+
+    /// Like the Air: has a lift-off distance, and doesn't tell its macros.
+    struct Plain {
+        table: Vec<u8>,
+        lift_off: u8,
+        macros: usize,
+    }
+
+    impl Mouse for Plain {
+        fn state(&mut self) -> Result<State> {
+            unreachable!()
+        }
+
+        fn set_profile(&mut self, _: u8) -> Result<bool> {
+            unreachable!()
+        }
+
+        fn read_block(&mut self, block: Block, _: u8) -> Result<Vec<u8>> {
+            Ok(match block {
+                Block::LiftOff => vec![self.lift_off],
+                _ => self.table.clone(),
+            })
+        }
+
+        fn write_block(&mut self, block: Block, _: u8, new: &[u8]) -> Result<()> {
+            match block {
+                Block::LiftOff => self.lift_off = new[0],
+                _ => self.table = new.to_vec(),
+            }
+            Ok(())
+        }
+
+        fn read_macro(&mut self, _: u8, _: u8, _: mouse::Progress) -> Result<Option<Vec<u8>>> {
+            panic!("it takes long and tells nothing")
+        }
+
+        fn write_macro(&mut self, _: &[u8], progress: mouse::Progress) -> Result<()> {
+            progress(1.0);
+            self.macros += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn changes_the_air() {
+        use crate::actions::MACRO_HOLD;
+        let mut table = vec![0; crate::air::BUTTONS_LEN];
+        table[..3].copy_from_slice(&[7, 125, 2]);
+        let table = with_button(&table, 0, [0, 0, 1, 1]);
+        let mut plain = Plain {
+            table: table.clone(),
+            lift_off: 1,
+            macros: 0,
+        };
+        let saved = std::cell::RefCell::new(Vec::new());
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut go = |command| {
+            let send = |u| {
+                sent.borrow_mut().push(u);
+                true
+            };
+            run(&mut plain, Model::Air, command, &send, |what, _, _| {
+                saved.borrow_mut().push(what.to_owned());
+                Ok(())
+            })
+        };
+        let lift_off = |old, new| Command::Write {
+            block: Block::LiftOff,
+            profile: 0,
+            old: vec![old],
+            new: vec![new],
+        };
+        let error = go(lift_off(0, 1)).unwrap_err().to_string();
+        assert!(error.contains("lift-off"), "{error}");
+        assert!(matches!(&sent.take()[..], [Update::Data(Block::LiftOff, 0, d)] if d == &[1]));
+        go(lift_off(1, 0)).unwrap();
+        assert!(saved.take().is_empty());
+
+        let mut data = vec![0; crate::protocol::MACRO_LEN];
+        data[..5].copy_from_slice(&[8, 0x13, 4, 2, 9]);
+        let command = Command::WriteMacro {
+            data,
+            button: MACRO_HOLD,
+        };
+        go(command.clone()).unwrap();
+        assert_eq!(saved.take(), ["buttons"]);
+        let new = with_button(&table, 9, MACRO_HOLD);
+        let [Update::Progress(_), Update::Data(Block::Buttons, 2, now)] = &sent.take()[..] else {
+            panic!("no buttons")
+        };
+        assert_eq!(*now, new);
+        // The button runs its macro already.
+        go(command).unwrap();
+        go(Command::Read(Block::Buttons, 2)).unwrap();
+        assert!(saved.take().is_empty());
+        assert_eq!(sent.take().len(), 1, "only the progress");
+        assert_eq!((plain.table, plain.lift_off, plain.macros), (new, 0, 2));
     }
 }

@@ -8,6 +8,7 @@ pub mod air;
 pub mod decode;
 pub mod dock;
 pub mod hid;
+pub mod mouse;
 #[cfg(any(test, feature = "samples"))]
 pub mod samples;
 pub mod settings;

@@ -14,8 +14,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::actions::has_left_click;
-use crate::dock::Transport;
-use crate::hid::Model;
+use crate::hid::{Model, Reports};
+use crate::mouse::{Block, Mouse, Progress, State};
 use crate::{MACRO_LEN, PROFILES, checksum_ok};
 
 pub const SETTINGS_LEN: usize = 63;
@@ -48,24 +48,50 @@ impl Direct {
     }
 }
 
-/// What exists once per profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Block {
-    Settings,
-    Buttons,
-}
-
-impl Block {
-    /// The code that selects it, its report and its length.
-    fn report(self) -> (u8, u8, usize) {
-        match self {
-            Self::Settings => (0x80, 6, SETTINGS_LEN),
-            Self::Buttons => (0x90, 7, BUTTONS_LEN),
-        }
+/// The code that selects it, its report and its length.
+fn report_of(what: Block) -> Result<(u8, u8, usize)> {
+    match what {
+        Block::Settings => Ok((0x80, 6, SETTINGS_LEN)),
+        Block::Buttons => Ok((0x90, 7, BUTTONS_LEN)),
+        Block::LiftOff => bail!("the lift-off distance of this mouse isn't known"),
     }
 }
 
-pub fn direct(mouse: &mut impl Transport, what: Direct) -> Result<Vec<u8>> {
+/// The mouse behind these reports.
+pub struct Ultra<R: Reports>(pub R);
+
+impl<R: Reports> Mouse for Ultra<R> {
+    fn state(&mut self) -> Result<State> {
+        let (profile, enabled) = active_profile(&mut self.0)?;
+        Ok(State {
+            profile,
+            enabled,
+            battery: None,
+        })
+    }
+
+    fn set_profile(&mut self, profile: u8) -> Result<bool> {
+        set_profile(&mut self.0, profile)
+    }
+
+    fn read_block(&mut self, what: Block, profile: u8) -> Result<Vec<u8>> {
+        block(&mut self.0, what, profile)
+    }
+
+    fn write_block(&mut self, what: Block, profile: u8, new: &[u8]) -> Result<()> {
+        write(&mut self.0, what, profile, new)
+    }
+
+    fn read_macro(&mut self, profile: u8, slot: u8, _: Progress) -> Result<Option<Vec<u8>>> {
+        read_macro(&mut self.0, profile, slot)
+    }
+
+    fn write_macro(&mut self, data: &[u8], _: Progress) -> Result<()> {
+        write_macro(&mut self.0, data)
+    }
+}
+
+pub fn direct(mouse: &mut impl Reports, what: Direct) -> Result<Vec<u8>> {
     let (report, len) = what.report();
     let data = mouse.get(report, len)?;
     ensure!(
@@ -76,9 +102,9 @@ pub fn direct(mouse: &mut impl Transport, what: Direct) -> Result<Vec<u8>> {
 }
 
 /// Fails unless the answer names this profile and has a valid checksum.
-pub fn block(mouse: &mut impl Transport, what: Block, profile: u8) -> Result<Vec<u8>> {
+pub fn block(mouse: &mut impl Reports, what: Block, profile: u8) -> Result<Vec<u8>> {
     ensure!(profile < PROFILES, "there is no profile {profile}");
-    let (code, report, len) = what.report();
+    let (code, report, len) = report_of(what)?;
     mouse.set(&[CONTROL, profile, code, 0])?;
     wait_ready(mouse).context("selecting what to read")?;
     let data = mouse.get(report, len)?;
@@ -87,7 +113,7 @@ pub fn block(mouse: &mut impl Transport, what: Block, profile: u8) -> Result<Vec
 }
 
 fn check(data: &[u8], what: Block, profile: u8) -> Result<()> {
-    let (_, report, len) = what.report();
+    let (_, report, len) = report_of(what)?;
     ensure!(
         data.len() == len && data[..3] == [report, len as u8, profile],
         "not the {what:?} of profile {}: {data:02x?}",
@@ -97,24 +123,24 @@ fn check(data: &[u8], what: Block, profile: u8) -> Result<()> {
     Ok(())
 }
 
-/// Makes this profile, counted from 0, the active one.
-pub fn set_profile(mouse: &mut impl Transport, profile: u8) -> Result<()> {
+/// Makes this profile, counted from 0, the active one. Returns false if it was.
+pub fn set_profile(mouse: &mut impl Reports, profile: u8) -> Result<bool> {
     let (active, count) = active_profile(mouse)?;
     ensure!(profile < count, "profile {} is turned off", profile + 1);
     if active == profile {
-        return Ok(());
+        return Ok(false);
     }
     let (report, len) = Direct::ActiveProfile.report();
     mouse.set(&[report, len as u8, profile, count])?;
     wait_ready(mouse).context("switching the profile")?;
     let (active, _) = active_profile(mouse)?;
     ensure!(active == profile, "the mouse didn't switch the profile");
-    Ok(())
+    Ok(true)
 }
 
 /// Writes a whole record and reads it back. If anything goes wrong, the previous
 /// one is written again.
-pub fn write(mouse: &mut impl Transport, what: Block, profile: u8, new: &[u8]) -> Result<()> {
+pub fn write(mouse: &mut impl Reports, what: Block, profile: u8, new: &[u8]) -> Result<()> {
     check(new, what, profile)?;
     ensure!(
         what != Block::Buttons || has_left_click(new),
@@ -136,7 +162,7 @@ pub fn write(mouse: &mut impl Transport, what: Block, profile: u8, new: &[u8]) -
     Err(error.context("write failed AND the previous data could not be restored"))
 }
 
-fn try_write(mouse: &mut impl Transport, what: Block, profile: u8, data: &[u8]) -> Result<()> {
+fn try_write(mouse: &mut impl Reports, what: Block, profile: u8, data: &[u8]) -> Result<()> {
     mouse.set(data)?;
     wait_ready(mouse).context("writing")?;
     ensure!(
@@ -147,7 +173,7 @@ fn try_write(mouse: &mut impl Transport, what: Block, profile: u8, data: &[u8]) 
 }
 
 /// The macro stored for a button, whether or not the button runs it.
-pub fn read_macro(mouse: &mut impl Transport, profile: u8, slot: u8) -> Result<Option<Vec<u8>>> {
+pub fn read_macro(mouse: &mut impl Reports, profile: u8, slot: u8) -> Result<Option<Vec<u8>>> {
     ensure!(
         profile < PROFILES && slot < 2 * Model::Ultra.inputs(),
         "there is no button {slot} in profile {profile}"
@@ -176,7 +202,7 @@ fn macro_place(data: &[u8]) -> Result<(u8, u8)> {
 
 /// Writes a macro to the place it names and reads it back. If anything goes
 /// wrong, the previous one is written again. There is no way to empty a slot.
-pub fn write_macro(mouse: &mut impl Transport, new: &[u8]) -> Result<()> {
+pub fn write_macro(mouse: &mut impl Reports, new: &[u8]) -> Result<()> {
     let (profile, slot) = macro_place(new)?;
     let before = read_macro(mouse, profile, slot)?;
     if before.as_deref() == Some(new) {
@@ -206,7 +232,7 @@ pub fn write_macro(mouse: &mut impl Transport, new: &[u8]) -> Result<()> {
 }
 
 /// The active profile, counted from 0, and the number of profiles.
-pub fn active_profile(mouse: &mut impl Transport) -> Result<(u8, u8)> {
+pub fn active_profile(mouse: &mut impl Reports) -> Result<(u8, u8)> {
     let data = direct(mouse, Direct::ActiveProfile)?;
     let (active, count) = (data[2], data[3]);
     ensure!(
@@ -216,7 +242,7 @@ pub fn active_profile(mouse: &mut impl Transport) -> Result<(u8, u8)> {
     Ok((active, count))
 }
 
-fn wait_ready(mouse: &mut impl Transport) -> Result<()> {
+fn wait_ready(mouse: &mut impl Reports) -> Result<()> {
     for _ in 0..POLLS {
         mouse.wait(DELAY);
         match mouse.get(CONTROL, CONTROL_LEN)?.get(1) {
@@ -245,7 +271,7 @@ mod tests {
         stuck: Option<u8>,
     }
 
-    impl Transport for Fake {
+    impl Reports for Fake {
         fn get(&mut self, report: u8, len: usize) -> Result<Vec<u8>> {
             let mut data = vec![0; len];
             data[0] = report;
@@ -323,7 +349,7 @@ mod tests {
         writes: usize,
     }
 
-    impl Transport for Holding {
+    impl Reports for Holding {
         fn get(&mut self, report: u8, _: usize) -> Result<Vec<u8>> {
             Ok(match report {
                 CONTROL => vec![CONTROL, 1, 0, 0],
@@ -384,7 +410,7 @@ mod tests {
     /// Holds one macro, and spoils the next `bad` writes.
     struct Slot(Vec<u8>, usize, Vec<Vec<u8>>);
 
-    impl Transport for Slot {
+    impl Reports for Slot {
         fn get(&mut self, report: u8, _: usize) -> Result<Vec<u8>> {
             Ok(match report {
                 CONTROL => vec![CONTROL, 1, 0, 0],
