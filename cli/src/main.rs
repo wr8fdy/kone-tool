@@ -407,7 +407,12 @@ fn backup(file: Option<PathBuf>, model: Option<Model>, full: bool) -> Result<()>
 fn write_macro(profile: u8, slot: u8, file: &Path, dry_run: bool, check: bool) -> Result<()> {
     let content = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let mac = if content.starts_with(&[0x08]) {
-        Macro::decode(&content).map_err(anyhow::Error::msg)?
+        let mac = Macro::decode(&content).map_err(anyhow::Error::msg)?;
+        ensure!(
+            mac.playback != decode::Playback::UntilPressed,
+            "this macro is from a Kone Pure Ultra; write it with the settings window"
+        );
+        mac
     } else {
         let spec: timers::MacroFile = serde_json::from_slice(&content)
             .with_context(|| format!("{} is not a macro file", file.display()))?;

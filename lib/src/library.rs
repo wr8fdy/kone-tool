@@ -10,10 +10,10 @@ use anyhow::{Context, Result, ensure};
 
 use crate::air::SLOTS;
 use crate::backup::{self, marked};
-use crate::decode::Macro;
+use crate::decode::{Macro, Playback};
 use crate::hid::Model;
 use crate::protocol::{MACRO_LEN, PROFILES};
-use crate::timers::MacroFile;
+use crate::timers::{MacroFile, Play};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
@@ -62,6 +62,19 @@ impl Entry {
     /// The mouse it was read from, if it was.
     pub fn origin(&self) -> Model {
         origin(&self.id())
+    }
+
+    /// As a file, which can be edited.
+    pub fn file(&self) -> Result<MacroFile> {
+        let mut file = self.content.file()?;
+        // Without `toggle_in_macro` this can be either, and is mostly a toggle.
+        if matches!(self.content, Content::Record(_))
+            && self.origin().spec().toggle_in_macro
+            && self.content.build()?.playback == Playback::WhilePressed
+        {
+            file.play = Play::Hold;
+        }
+        Ok(file)
     }
 }
 

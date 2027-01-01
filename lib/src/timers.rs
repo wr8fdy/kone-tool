@@ -8,6 +8,7 @@ use crate::actions::{MACRO_HOLD, MACRO_ONCE, MACRO_TOGGLE, Record};
 use crate::decode::{
     EVENTS_LEN, Event, Macro, Pause, Playback, TICKS_PER_SECOND, key_code, key_name,
 };
+use crate::model::Model;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,15 +55,18 @@ impl Play {
         *self == Self::default()
     }
 
-    pub fn playback(self) -> Playback {
+    /// What the macro says about it on this mouse.
+    pub fn playback(self, model: Model) -> Playback {
         match self {
+            Self::Toggle if model.spec().toggle_in_macro => Playback::UntilPressed,
             Self::Toggle | Self::Hold => Playback::WhilePressed,
             Self::Once => Playback::Repeat(1),
         }
     }
 
-    pub fn button(self) -> Record {
+    pub fn button(self, model: Model) -> Record {
         match self {
+            Self::Toggle if model.spec().toggle_in_macro => MACRO_ONCE,
             Self::Toggle => MACRO_TOGGLE,
             Self::Hold => MACRO_HOLD,
             Self::Once => MACRO_ONCE,
@@ -255,7 +259,8 @@ impl MacroFile {
             header_lost: false,
             group: self.group.clone(),
             name: self.name.clone(),
-            playback: self.play.playback(),
+            // `app::macros` changes it for the others.
+            playback: self.play.playback(Model::Air),
             events,
             tail: 0,
         })
@@ -308,7 +313,7 @@ impl MacroFile {
     pub fn from_macro(m: &Macro) -> Result<Self> {
         ensure!(!m.header_lost, "the start of this macro is missing");
         let play = match m.playback {
-            Playback::WhilePressed => Play::Toggle,
+            Playback::WhilePressed | Playback::UntilPressed => Play::Toggle,
             Playback::Repeat(1) => Play::Once,
             _ => bail!("a macro that {} can't be edited", m.playback),
         };
@@ -605,7 +610,7 @@ mod tests {
             let file = read(text);
             let m = file.build().unwrap();
             assert_eq!(m.encode(0, 9).unwrap()[77..81], loops);
-            assert_eq!(file.play.button(), button);
+            assert_eq!(file.play.button(Model::Air), button);
             let first = m.events[0].pause.ms();
             assert_eq!(first < 5.0, file.play == Play::Once, "{first}");
             let saved = serde_json::to_string(&file).unwrap();

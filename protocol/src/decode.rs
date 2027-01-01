@@ -27,6 +27,8 @@ pub struct Macro {
 pub enum Playback {
     Repeat(u16),
     WhilePressed,
+    /// Until the next press. Only for mice with `Spec::toggle_in_macro`.
+    UntilPressed,
     Unknown(u16, u16),
 }
 
@@ -36,6 +38,7 @@ impl fmt::Display for Playback {
             Self::Repeat(1) => write!(f, "runs once"),
             Self::Repeat(n) => write!(f, "repeats {n} times"),
             Self::WhilePressed => write!(f, "repeats while pressed"),
+            Self::UntilPressed => write!(f, "repeats until pressed again"),
             Self::Unknown(a, b) => write!(f, "unknown loop setting {a}/{b}"),
         }
     }
@@ -112,6 +115,7 @@ impl Macro {
             playback: match (word(77), word(79)) {
                 (0, n) => Playback::Repeat(n),
                 (1, 0) => Playback::WhilePressed,
+                (2, 0) => Playback::UntilPressed,
                 (a, b) => Playback::Unknown(a, b),
             },
             events,
@@ -148,6 +152,7 @@ impl Macro {
         let (mode, count) = match self.playback {
             Playback::Repeat(n) => (0, n),
             Playback::WhilePressed => (1, 0),
+            Playback::UntilPressed => (2, 0),
             Playback::Unknown(a, b) => (a, b),
         };
         data[77..79].copy_from_slice(&u16::to_le_bytes(mode));

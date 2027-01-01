@@ -49,8 +49,9 @@ pub struct Spec {
     /// Buttons that may hold a macro, the most useful first. Without the plain
     /// clicks and scrolling, which are easy to miss, and Easy-Shift itself.
     pub macro_slots: &'static [u8],
-    /// Otherwise it runs them once per press.
-    pub loops_macros: bool,
+    /// The macro itself says whether a press starts and stops its loop. Otherwise
+    /// the button's record does.
+    pub toggle_in_macro: bool,
     /// The macro of any button can be read, and not only the one that was
     /// started last.
     pub tells_macros: bool,

@@ -56,7 +56,7 @@ pub static SPEC: Spec = Spec {
     media_keys: false,
 
     macro_slots: &[7, 8, 5, 6, 2, 16, 17, 14, 15, 11],
-    loops_macros: false,
+    toggle_in_macro: true,
     tells_macros: true,
     macro_seconds: None,
 

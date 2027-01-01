@@ -202,8 +202,14 @@ see `protocol/src/dock.rs`. Other reports, such as the factory reset, are never 
 The Kone Pure Ultra (`1e7d:2dd2`) speaks the protocol of the Kain 120, described in
 https://github.com/crt0512/rockcat-swarm. Seen on a real one with firmware 1.06:
 settings have 63 bytes, and the button table has 77, for nine inputs on two layers.
-The applet and the settings window support it. It runs
-macros only once per press, and tells which ones it holds.
+The applet and the settings window support it. It tells
+which macros it holds, and loops them too, although this is stored differently:
+
+- Loop bytes `02 00 00 00` in the macro start and stop it by a press, if the
+  button's mode is `0x0700` or `0x0701`. `0x0702`, which does this on the Air,
+  didn't start and stop any kind of macro.
+- Loop bytes `01 00 00 00` with `0x0701` run it while the button is held.
+- Loop bytes `00 00 n 00` with `0x0700` run it n times.
 
 Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
 

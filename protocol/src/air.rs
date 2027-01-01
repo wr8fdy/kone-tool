@@ -72,7 +72,7 @@ pub static SPEC: Spec = Spec {
     macro_slots: &[
         9, 10, 5, 6, 7, 8, 11, 12, 2, 24, 25, 20, 21, 22, 23, 26, 27, 17,
     ],
-    loops_macros: true,
+    toggle_in_macro: false,
     tells_macros: false,
     macro_seconds: Some(15),
 

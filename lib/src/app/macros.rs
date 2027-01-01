@@ -13,7 +13,7 @@ use super::{Dialog, Message as AppMessage};
 use crate::actions::{self, Record};
 use crate::decode::{Macro, Playback, macro_trigger};
 use crate::hid::Model;
-use crate::library::{self, Backups, Content, Library, OnMouse, Saved};
+use crate::library::{self, Backups, Content, Entry, Library, OnMouse, Saved};
 use crate::script;
 use crate::timers::{MacroFile, Play, Random, Step, Timer, timers_from_text};
 
@@ -369,11 +369,10 @@ impl Page {
         self.model.spec().macro_slots
     }
 
-    /// Some mice run every macro once per press, whatever the file says. That
-    /// stays as it is, for the others.
-    fn fit(&self, mut m: Macro) -> Macro {
-        if !self.model.spec().loops_macros {
-            m.playback = Play::Once.playback();
+    /// The mice store differently how a macro loops. The file stays as it is.
+    fn fit(&self, mut m: Macro, play: Play) -> Macro {
+        if matches!(m.playback, Playback::WhilePressed | Playback::UntilPressed) {
+            m.playback = play.playback(self.model);
         }
         m
     }
@@ -426,7 +425,7 @@ impl Page {
         let entry = self.library.as_ref()?.entries.get(self.picked)?;
         match self.drafts.get(&entry.path) {
             Some(draft) => Some(draft.clone()),
-            None => Some(Draft::new(&entry.content.file().ok()?)),
+            None => Some(Draft::new(&entry.file().ok()?)),
         }
     }
 
@@ -442,7 +441,7 @@ impl Page {
         else {
             return;
         };
-        if entry.content.file().is_ok_and(|f| Draft::new(&f) == draft) {
+        if entry.file().is_ok_and(|f| Draft::new(&f) == draft) {
             self.drafts.remove(&entry.path);
         } else {
             self.drafts.insert(entry.path.clone(), draft);
@@ -521,27 +520,29 @@ impl Page {
         }
     }
 
-    /// The macro as it is on the screen.
+    /// The macro as it is on the screen, for this mouse.
     pub fn build(&self) -> Result<Macro> {
+        Ok(self.fit(self.plain()?, self.play()))
+    }
+
+    fn plain(&self) -> Result<Macro> {
         if let Some(error) = self.text_error() {
             bail!("{error}");
         }
-        let m = match self.draft() {
+        match self.draft() {
             Some(draft) if self.unsaved() => draft.file()?.build(),
             _ => self.content().context("no macro selected")?.build(),
-        };
-        m.map(|m| self.fit(m))
+        }
     }
 
     /// Macros read from a mouse don't say how their button ran them. Swarm's
     /// looping ones were all started and stopped by a press.
     pub fn play(&self) -> Play {
-        if !self.model.spec().loops_macros {
-            return Play::Once;
-        }
-        match (self.draft(), self.build()) {
+        match (self.draft(), self.plain()) {
             (Some(draft), _) => draft.play,
-            (None, Ok(m)) if m.playback != Playback::WhilePressed => Play::Once,
+            (None, Ok(m)) if matches!(m.playback, Playback::Repeat(_) | Playback::Unknown(..)) => {
+                Play::Once
+            }
             _ => Play::Toggle,
         }
     }
@@ -639,16 +640,19 @@ impl Page {
     /// The entry with the same macro and true, or one with its name and false.
     pub fn pc_copy(&self, data: &[u8]) -> Option<(usize, bool)> {
         let library = self.library.as_ref()?;
-        let once = |m: Macro| self.fit(m).encode(0, 0).ok();
+        // As it would be written to this mouse.
+        let fitted = |e: &Entry| {
+            let play = e.file().ok()?.play;
+            let m = self.fit(e.content.build().ok()?, play);
+            m.encode(0, 0).ok()
+        };
         let same = || {
-            let wanted = once(Macro::decode(data).ok()?)?;
-            library.entries.iter().position(|e| {
-                let held = e.content.build().ok().and_then(once);
-                held.is_some_and(|h| library::body(&h) == library::body(&wanted))
+            let mut entries = library.entries.iter();
+            entries.position(|e| {
+                fitted(e).is_some_and(|held| library::body(&held) == library::body(data))
             })
         };
-        let only_once = !self.model.spec().loops_macros;
-        if let Some(i) = library.find(data).or_else(|| only_once.then(same)?) {
+        if let Some(i) = library.find(data).or_else(same) {
             return Some((i, true));
         }
         let name = Macro::decode(data).ok()?.name;
@@ -687,25 +691,11 @@ impl Page {
             .map(|n| format!("New macro {n}"))
             .find(|n| library.entries.iter().all(|e| e.content.name() != *n))
             .context("no free name")?;
-        let file = if !self.model.spec().loops_macros {
-            let step = |down, after_ms| Step {
-                key: "1".into(),
-                down,
-                after_ms,
-            };
-            MacroFile {
-                name,
-                play: Play::Once,
-                events: vec![step(true, 100), step(false, 50)],
-                ..MacroFile::default()
-            }
-        } else {
-            let timer = Timer {
-                key: "1".into(),
-                every_ms: 1000,
-            };
-            MacroFile::with_timers(&name, vec![timer])
+        let timer = Timer {
+            key: "1".into(),
+            every_ms: 1000,
         };
+        let file = MacroFile::with_timers(&name, vec![timer]);
         self.picked = library.add(file)?;
         Ok(())
     }
@@ -736,7 +726,7 @@ impl Page {
         self.written = Some((data.clone(), play));
         Ok(Request::Write {
             data,
-            button: play.button(),
+            button: play.button(self.model),
         })
     }
 
@@ -769,7 +759,12 @@ impl Page {
             }
             let place = place(self.model, data[3], data[4]);
             if self.model.spec().tells_macros {
-                self.status = format!("Written and checked. Press {place} to run it.");
+                let run = match play {
+                    Play::Toggle => format!("Press {place} to start it and again to stop it"),
+                    Play::Hold => format!("Hold {place} to run it"),
+                    Play::Once => format!("Press {place} to run it"),
+                };
+                self.status = format!("Written and checked. {run}.");
                 return;
             }
             let run = match play {
@@ -1309,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ultra_runs_macros_of_the_pc_once() {
+    fn the_ultra_loops_macros_of_the_pc() {
         let dir = std::env::temp_dir().join(format!("kone-ultra-macros-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let backups = Backups::new(dir.join("backups"));
@@ -1332,11 +1327,43 @@ mod tests {
         };
         assert_eq!((button, &data[3..5]), (actions::MACRO_ONCE, &[4, 8][..]));
         let m = Macro::decode(&data).unwrap();
-        assert_eq!(m.playback, Playback::Repeat(1));
-        assert_eq!(page.draft().unwrap().play, Play::Toggle, "kept for the Air");
+        assert_eq!(m.playback, Playback::UntilPressed);
+        assert!(!page.unsaved(), "the file is for every mouse");
         page.written();
         assert!(page.status.contains("Rear top in profile 5"));
         assert_eq!(page.pc_copy(&data), Some((0, true)));
+
+        // Read from the mouse, it can be written to the Air.
+        let library = page.library.as_mut().unwrap();
+        library.delete(0).unwrap();
+        for (loops, play) in [(2, Play::Toggle), (1, Play::Hold)] {
+            let mut read = data.clone();
+            read[77] = loops;
+            crate::protocol::set_checksum(&mut read);
+            page.read(&read);
+            assert_eq!((page.play(), page.pc_copy(&read)), (play, Some((0, true))));
+            assert_eq!(page.build().unwrap().encode(4, 8).unwrap(), read);
+            page.model = Model::Air;
+            assert_eq!(page.build().unwrap().playback, Playback::WhilePressed);
+            page.model = Model::Ultra;
+            page.library.as_mut().unwrap().delete(0).unwrap();
+        }
+        for (play, loops, button) in [
+            (Play::Hold, [1, 0, 0, 0], actions::MACRO_HOLD),
+            (Play::Once, [0, 0, 1, 0], actions::MACRO_ONCE),
+        ] {
+            page.update(Message::New, 4, None);
+            page.update(Message::Play(play), 4, None);
+            page.update(Message::Target(1), 4, None);
+            let Some(Request::Write { data, button: b }) =
+                page.update(Message::Write, 4, Some(&table))
+            else {
+                panic!("{}", page.status)
+            };
+            assert_eq!((&data[77..81], b), (&loops[..], button));
+        }
+        // Nothing was written, so `data` is still the last one known.
+        page.copied(&data);
 
         // The mouse tells that another program wrote one, and then none.
         let mut other = data.clone();
@@ -1348,12 +1375,12 @@ mod tests {
         assert_eq!(page.held().unwrap().name(4, 8), None);
         page.update(Message::Place(Place::Backups), 4, None);
         let names: Vec<_> = page.saved.iter().map(|s| s.content.name()).collect();
-        assert_eq!(names, ["xoop", "loop"]);
+        assert_eq!(names[..2], ["xoop", "loop"]);
         let place = library::slot_of(&page.saved[0].id);
         assert_eq!(place, Some((Model::Ultra, 4, 8)));
 
         page.update(Message::New, 4, None);
-        assert_eq!(page.draft().unwrap().kind, Kind::Steps);
+        assert_eq!(page.draft().unwrap().kind, Kind::Timers);
         assert!(page.build().is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }

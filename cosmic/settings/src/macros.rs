@@ -14,7 +14,6 @@ use kone::app::macros::{Draft, Kind, Message, Mode, Page, Place};
 use kone::app::recorder::Recorder;
 use kone::app::words::{ago, place, time};
 use kone::decode::{self, EVENTS_LEN, Macro, Playback, macro_trigger, record};
-use kone::hid::Model;
 use kone::library::{self, Content};
 use kone::timers::Play;
 
@@ -182,6 +181,7 @@ impl<'a> View<'a> {
             return (list, page);
         };
         let play = match trigger {
+            _ if m.playback == Playback::UntilPressed => Play::Toggle,
             "while held" => Play::Hold,
             "play once" => Play::Once,
             _ => Play::Toggle,
@@ -342,7 +342,7 @@ impl<'a> View<'a> {
             page.push(timeline);
             return page;
         };
-        page.push(head(&draft, self.page.model).map(own));
+        page.push(head(&draft).map(own));
         let body = match self.page.mode {
             Mode::Record => self.record_page().map(own),
             Mode::Edit => {
@@ -359,11 +359,7 @@ impl<'a> View<'a> {
                 ])
                 .spacing(8)
                 .align_y(Alignment::Center);
-                let mut edit = vec![editor(&draft)];
-                // It describes keys that repeat.
-                if self.page.model.spec().loops_macros {
-                    edit.insert(0, describe.into());
-                }
+                let edit = vec![describe.into(), editor(&draft)];
                 let edit = widget::column::with_children(edit);
                 Element::from(edit.spacing(8)).map(own)
             }
@@ -613,18 +609,14 @@ fn input<'a>(hint: &'static str, value: &str, width: f32) -> widget::TextInput<'
 }
 
 /// What all ways of editing have in common.
-fn head<'a>(draft: &Draft, model: Model) -> Element<'a, Message> {
+fn head<'a>(draft: &Draft) -> Element<'a, Message> {
     let plays = [
         ("Click to start and stop", Play::Toggle),
         ("While held", Play::Hold),
         ("Once per press", Play::Once),
     ];
     let plays = plays.map(|(name, p)| choice(name, p == draft.play, Message::Play(p)).into());
-    let runs = if model.spec().loops_macros {
-        widget::row::with_children(plays).spacing(6).into()
-    } else {
-        text::body("Once per press. This mouse can't loop macros.").into()
-    };
+    let runs = widget::row::with_children(plays).spacing(6).into();
     let name = input("Name", &draft.name, 300.0).on_input(Message::Name);
     let fields =
         widget::column::with_children(vec![field("Name", name.into()), field("Runs", runs)]);

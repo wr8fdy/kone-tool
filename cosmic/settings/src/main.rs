@@ -505,10 +505,10 @@ impl App {
         }
         if self.session.group == Group::Macro {
             list = list.push(text::body(
-                if self.model.spec().loops_macros {
-                    "Runs the macro stored for this button. The macros page puts another macro on it, also one that runs once per press."
+                if self.model.spec().toggle_in_macro {
+                    "Runs the macro stored for this button. One that a press starts and stops does so with either choice. The macros page puts another macro on it."
                 } else {
-                    "Runs the macro stored for this button once per press. The macros page puts another macro on it."
+                    "Runs the macro stored for this button. The macros page puts another macro on it, also one that runs once per press."
                 },
             ));
             list = list
