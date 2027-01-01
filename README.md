@@ -40,10 +40,10 @@ Ultra.
 
     cargo run -- find              # doesn't send anything
     cargo run -- info              # plain reads
-    cargo run -- backup mine.json  # never overwrites a file
+    cargo run -- backup mine.json  # never overwrites a file; any mouse
+    cargo run -- backup --mouse ultra  # if several are connected
     cargo run -- show mine.json --events
     cargo run -- watch             # save macros as buttons are pressed
-    cargo run -- ultra-backup      # a Kone Pure Ultra, without its macros
 
 ## Macro files
 

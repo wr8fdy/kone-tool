@@ -150,6 +150,12 @@ impl<R: Reports> Mouse for Ultra<R> {
         read_macro(&mut self.0, profile, slot)
     }
 
+    fn values(&mut self) -> Vec<(String, Result<Vec<u8>>)> {
+        let all = [Direct::Info, Direct::ActiveProfile];
+        all.map(|what| (format!("{what:?}"), direct(&mut self.0, what)))
+            .into()
+    }
+
     fn write_macro(&mut self, data: &[u8], _: Progress) -> Result<()> {
         write_macro(&mut self.0, data)
     }

@@ -62,6 +62,18 @@ pub trait Mouse {
     /// `Spec::tells_macros`, it is the one that was started last, from any slot.
     fn read_macro(&mut self, profile: u8, slot: u8, progress: Progress) -> Result<Option<Vec<u8>>>;
 
+    /// Whether `read_macro` would return this one. Can be much quicker.
+    fn has_macro(&mut self, profile: u8, slot: u8, known: &[u8]) -> Result<bool> {
+        let held = self.read_macro(profile, slot, &mut |_| {})?;
+        Ok(held.as_deref() == Some(known))
+    }
+
+    /// Everything else that can be read, as it is, for backups: by name, each
+    /// with its data or why it couldn't be read.
+    fn values(&mut self) -> Vec<(String, Result<Vec<u8>>)> {
+        Vec::new()
+    }
+
     /// Puts it in the slot that it names. Only if `Spec::tells_macros`, it is
     /// known to be there afterwards.
     fn write_macro(&mut self, data: &[u8], progress: Progress) -> Result<()>;

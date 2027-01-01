@@ -591,6 +591,24 @@ impl<T: Transport> Mouse for Air<T> {
         self.macro_slot_with(profile, slot, progress).map(Some)
     }
 
+    fn has_macro(&mut self, profile: u8, slot: u8, known: &[u8]) -> Result<bool> {
+        self.macro_matches(profile, slot, known)
+    }
+
+    fn values(&mut self) -> Vec<(String, Result<Vec<u8>>)> {
+        let all = [
+            Direct::Firmware,
+            Direct::Status,
+            Direct::ActiveProfile,
+            Direct::Debounce,
+            Direct::EasyShift,
+            Direct::Storage,
+            Direct::LiftOff,
+        ];
+        all.map(|what| (format!("{what:?}"), self.read(what)))
+            .into()
+    }
+
     fn write_macro(&mut self, data: &[u8], progress: Progress) -> Result<()> {
         self.write_macro_with(data, progress)
     }
@@ -1051,6 +1069,10 @@ mod tests {
         mouse.write_macro(&data, &mut |part| done = part).unwrap();
         assert!((done - 1.0).abs() < 0.001);
         assert_eq!(mouse.last_macro(&mut |_| {}).unwrap(), data);
+        assert!(mouse.has_macro(0, 0, &data).unwrap());
         assert_eq!(mouse.read_macro(0, 0, &mut |_| {}).unwrap(), Some(data));
+        let values = mouse.values();
+        assert!(values.len() == 7 && values.iter().all(|(_, v)| v.is_ok()));
+        assert_eq!(values[6].0, "LiftOff", "as restoring looks for it");
     }
 }

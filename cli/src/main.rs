@@ -11,19 +11,20 @@ use kone::air::{Air, Direct, SLOTS};
 use kone::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
 use kone::decode::{self, Macro};
 use kone::dock::{self, Lights};
-use kone::hid::{self, HidRaw, HidReports};
+use kone::hid::{self, HidRaw, HidReports, Model};
 use kone::library::{Backups, OnMouse};
-use kone::mouse::Block;
+use kone::mouse::{self, Block, Mouse};
 use kone::protocol::{self, PROFILES};
 use kone::settings::Settings;
-use kone::{actions, auto, timers, ultra, windows};
+use kone::{actions, auto, timers, windows};
 
 /// Thumb T3. Every slot has returned the same data so far.
 const WATCH_SLOT: u8 = 9;
 
-/// Back up and inspect the onboard memory of a ROCCAT Kone XP Air.
+/// Back up and inspect the onboard memory of a ROCCAT Kone mouse.
 ///
-/// For a Kone Pure Ultra there is only ultra-backup; the window can change it.
+/// Apart from find, backup and show, all of this is for the Kone XP Air. The
+/// settings window can change the Kone Pure Ultra too.
 ///
 /// Only profile, auto, write-macro, bind, restore-buttons and restore-settings
 /// change anything saved in the mouse, and only restore-dock in its dock.
@@ -58,16 +59,16 @@ enum Command {
     Info,
     /// Save all profiles, buttons and macros to a new file
     Backup {
-        /// Default: kone-xp-air-<unix time>.json
+        /// Default: the name of the mouse and the time, such as
+        /// kone-xp-air-<unix time>.json
         file: Option<PathBuf>,
-        /// Read all 150 macro slots, not only those assigned to buttons
+        /// Which mouse, if several are connected: a part of its name, such as
+        /// air or ultra
+        #[arg(long, value_parser = named)]
+        mouse: Option<Model>,
+        /// Read all macro slots, not only those assigned to buttons
         #[arg(long)]
         full: bool,
-    },
-    /// Save the settings and buttons of a Kone Pure Ultra, without its macros
-    UltraBackup {
-        /// Default: kone-pure-ultra-<unix time>.json
-        file: Option<PathBuf>,
     },
     /// Read single macro slots completely and print their raw bytes
     Slot {
@@ -179,7 +180,7 @@ fn main() -> Result<()> {
         Command::Find => {
             let models = hid::connected();
             // Without any, the error says what to connect.
-            let air = models.is_empty().then_some(hid::Model::Air);
+            let air = models.is_empty().then_some(Model::Air);
             for model in models.into_iter().chain(air) {
                 print_device(&hid::find_model(model)?);
             }
@@ -197,8 +198,7 @@ fn main() -> Result<()> {
             auto::run(&auto::Rules::load(&path)?)
         }
         Command::Info => info(),
-        Command::Backup { file, full } => backup(file, full),
-        Command::UltraBackup { file } => ultra_backup(file),
+        Command::Backup { file, mouse, full } => backup(file, mouse, full),
         Command::Slot { profile, slots } => print_slots(profile - 1, &slots),
         Command::Watch { dir } => watch(dir),
         Command::WriteMacro {
@@ -298,29 +298,46 @@ fn print_slots(profile: u8, slots: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn backup(file: Option<PathBuf>, full: bool) -> Result<()> {
+/// The mouse that was asked for, or else the only one there is.
+fn choose(model: Option<Model>) -> Result<hid::DeviceInfo> {
+    let model = match (model, &hid::connected()[..]) {
+        (Some(model), _) | (None, &[model]) => model,
+        (None, []) => bail!("no mouse found; connect it with its cable or its receiver"),
+        (None, several) => {
+            let names: Vec<_> = several.iter().map(|m| m.name()).collect();
+            bail!(
+                "several mice are connected ({}); pick one with --mouse and a part of its name",
+                names.join(", ")
+            )
+        }
+    };
+    hid::find_model(model)
+}
+
+fn named(text: &str) -> Result<Model, String> {
+    Model::named(text).ok_or_else(|| {
+        let names = Model::ALL.map(Model::name).join(", ");
+        format!("use a part of a name that only one has: {names}")
+    })
+}
+
+fn backup(file: Option<PathBuf>, model: Option<Model>, full: bool) -> Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let file = file.unwrap_or_else(|| format!("kone-xp-air-{now}.json").into());
+    let device = choose(model)?;
+    let model = device.model;
+    let file = file.unwrap_or_else(|| {
+        let name = model.name().to_lowercase().replace(' ', "-");
+        format!("{name}-{now}.json").into()
+    });
     // Fail now rather than after minutes of reading.
     ensure!(!file.exists(), "{} already exists", file.display());
 
-    let device = hid::find()?;
     print_device(&device);
-    let mut mouse = Air::connect(HidRaw::open(&device)?)?;
+    let mut mouse = mouse::open(&device)?;
     let mut b = Backup::new(&device, now);
 
     println!("Reading profiles...");
-    for what in [
-        Direct::Firmware,
-        Direct::Status,
-        Direct::ActiveProfile,
-        Direct::Debounce,
-        Direct::EasyShift,
-        Direct::Storage,
-        Direct::LiftOff,
-    ] {
-        let name = format!("{what:?}");
-        let result = mouse.read(what);
+    for (name, result) in mouse.values() {
         if let Some(data) = b.keep(&name, result) {
             b.values.push(Value {
                 name,
@@ -328,10 +345,15 @@ fn backup(file: Option<PathBuf>, full: bool) -> Result<()> {
             });
         }
     }
+    // Then it speaks another protocol than expected.
+    ensure!(
+        !b.values.is_empty(),
+        "the mouse didn't answer; nothing else was sent, and nothing was saved"
+    );
     for index in 0..PROFILES {
-        let settings = mouse.settings(index);
+        let settings = mouse.read_block(Block::Settings, index);
         let settings = b.keep(&format!("profile {} settings", index + 1), settings);
-        let buttons = mouse.buttons(index);
+        let buttons = mouse.read_block(Block::Buttons, index);
         let buttons = b.keep(&format!("profile {} buttons", index + 1), buttons);
         b.profiles.push(Profile {
             index,
@@ -350,65 +372,35 @@ fn backup(file: Option<PathBuf>, full: bool) -> Result<()> {
 
     println!("Reading macros...");
     let mut failures = 0;
-    let slots = (0..PROFILES).flat_map(|p| (0..SLOTS).map(move |s| (p, s)));
+    let slots = (0..PROFILES).flat_map(|p| (0..2 * model.inputs()).map(move |s| (p, s)));
     for (profile, slot) in slots {
         let table = b.profiles[usize::from(profile)].buttons.as_ref();
         let assigned = table.is_some_and(|t| decode::macro_trigger(&t.0, slot).is_some());
         if !assigned && !full {
             continue;
         }
-        let result = read_macro(&mut mouse, &b.macros, profile, slot);
+        let result = read_macro(mouse.as_mut(), model, &b.macros, profile, slot);
         let what = format!("macro {}/{slot}", profile + 1);
-        if let Some(record) = b.keep(&what, result) {
-            b.macros.push(record);
-        } else {
-            failures += 1;
-            if failures == 5 {
-                eprintln!("Too many failures, skipping the remaining macros");
-                break;
+        match b.keep(&what, result) {
+            Some(Some(record)) => b.macros.push(record),
+            Some(None) if assigned => println!(
+                "Profile {}, {}: the button runs a macro, but there is none",
+                profile + 1,
+                decode::slot_name_on(model, slot)
+            ),
+            Some(None) => {}
+            None => {
+                failures += 1;
+                if failures == 5 {
+                    eprintln!("Too many failures, skipping the remaining macros");
+                    break;
+                }
             }
         }
     }
     b.save(&file)?;
     println!("Saved {}\n", file.display());
     show(&b, false)?;
-    finish(&b, &file)
-}
-
-fn ultra_backup(file: Option<PathBuf>) -> Result<()> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let file = file.unwrap_or_else(|| format!("kone-pure-ultra-{now}.json").into());
-    ensure!(!file.exists(), "{} already exists", file.display());
-
-    let device = hid::find_model(hid::Model::Ultra)?;
-    print_device(&device);
-    let mut mouse = HidReports::open(&device.node)?;
-    let mut b = Backup::new(&device, now);
-    for what in [ultra::Direct::Info, ultra::Direct::ActiveProfile] {
-        let name = format!("{what:?}");
-        let result = ultra::direct(&mut mouse, what);
-        if let Some(data) = b.keep(&name, result) {
-            b.values.push(Value {
-                name,
-                data: Hex(data),
-            });
-        }
-    }
-    // If not even these work, it speaks another protocol than expected.
-    ensure!(b.complete, "nothing else was sent, and nothing was saved");
-    for index in 0..PROFILES {
-        let settings = ultra::block(&mut mouse, Block::Settings, index);
-        let settings = b.keep(&format!("profile {} settings", index + 1), settings);
-        let buttons = ultra::block(&mut mouse, Block::Buttons, index);
-        let buttons = b.keep(&format!("profile {} buttons", index + 1), buttons);
-        b.profiles.push(Profile {
-            index,
-            settings: settings.map(Hex),
-            buttons: buttons.map(Hex),
-        });
-    }
-    b.save(&file)?;
-    println!("Saved {}; macros are not included", file.display());
     finish(&b, &file)
 }
 
@@ -438,7 +430,7 @@ fn write_macro(profile: u8, slot: u8, file: &Path, dry_run: bool, check: bool) -
         println!("Verified: {place} holds exactly this macro.");
         return Ok(());
     }
-    let mut on_mouse = OnMouse::of(hid::Model::Air)?;
+    let mut on_mouse = OnMouse::of(Model::Air)?;
     if on_mouse.replace(profile, slot, &Backups::new(Backups::default_dir()?))? {
         println!("The macro that was there is backed up; the settings window can restore it.");
     }
@@ -513,7 +505,7 @@ fn saved_block(file: &Path, profile: u8, part: fn(&Profile) -> Option<&Hex>) -> 
     }
     let backup = Backup::load(file)?;
     ensure!(
-        backup.model() != Some(hid::Model::Ultra),
+        backup.model() != Some(Model::Ultra),
         "this backup is of a Kone Pure Ultra; restore it in the settings window"
     );
     let saved = backup.profiles.iter().find(|p| p.index == profile - 1);
@@ -536,7 +528,7 @@ fn restore_settings(profile: u8, saved: Vec<u8>) -> Result<()> {
     backup::write_private(&file, &before)?;
     println!("Previous settings saved to {}", file.display());
     mouse.write_settings(profile, &new)?;
-    kone::notice::settings_written(hid::Model::Air, profile);
+    kone::notice::settings_written(Model::Air, profile);
     println!("Written, and verified by reading back.");
     Ok(())
 }
@@ -672,29 +664,32 @@ fn watch(dir: Option<PathBuf>) -> Result<()> {
     }
 }
 
-/// Reads a slot, or only compares it if an earlier slot had the same macro.
+/// `None` if the slot is empty. If every slot may return the same macro, it is
+/// only compared with the earlier ones where that is enough.
 fn read_macro(
-    mouse: &mut Air<HidRaw>,
+    mouse: &mut dyn Mouse,
+    model: Model,
     known: &[MacroRecord],
     profile: u8,
     slot: u8,
-) -> Result<MacroRecord> {
-    let mut record = MacroRecord {
+) -> Result<Option<MacroRecord>> {
+    let record = |same_as, data: Option<Vec<u8>>| MacroRecord {
         profile,
         slot,
-        same_as: None,
-        data: None,
+        same_as,
+        data: data.map(Hex),
     };
-    for (i, other) in known.iter().enumerate() {
-        if let Some(data) = &other.data
-            && mouse.macro_matches(profile, slot, &data.0)?
-        {
-            record.same_as = Some(i);
-            return Ok(record);
+    if !model.spec().tells_macros {
+        for (i, other) in known.iter().enumerate() {
+            if let Some(data) = &other.data
+                && mouse.has_macro(profile, slot, &data.0)?
+            {
+                return Ok(Some(record(Some(i), None)));
+            }
         }
     }
-    record.data = Some(Hex(mouse.macro_slot(profile, slot)?));
-    Ok(record)
+    let held = mouse.read_macro(profile, slot, &mut |_| {})?;
+    Ok(held.map(|data| record(None, Some(data))))
 }
 
 fn finish(b: &Backup, file: &Path) -> Result<()> {
@@ -733,7 +728,7 @@ fn show(b: &Backup, events: bool) -> Result<()> {
             println!(
                 "    profile {}, {} ({trigger})",
                 m.profile + 1,
-                decode::slot_name_on(b.model().unwrap_or(hid::Model::Air), m.slot)
+                decode::slot_name_on(b.model().unwrap_or(Model::Air), m.slot)
             );
         }
     }

@@ -105,6 +105,15 @@ impl Model {
         Self::ALL.into_iter().find(|m| wanted(m.spec()))
     }
 
+    /// The mouse with this in its name, unless there are several.
+    pub fn named(text: &str) -> Option<Self> {
+        let text = text.trim().to_lowercase();
+        let mut found = Self::ALL
+            .into_iter()
+            .filter(|m| m.name().to_lowercase().contains(&text));
+        found.next().filter(|_| found.next().is_none())
+    }
+
     /// The mouse with this USB vendor and product.
     pub fn of(id: (u16, u16)) -> Option<Self> {
         Self::find(|s| s.wired.contains(&id) || s.receivers.contains(&id))
@@ -144,6 +153,17 @@ mod tests {
         ] {
             assert_eq!(count(all.iter().map(|s| key(s)).collect()), all.len());
         }
+    }
+
+    #[test]
+    fn finds_mice_by_name() {
+        assert_eq!(Model::named("air"), Some(Model::Air));
+        assert_eq!(Model::named("Pure Ultra"), Some(Model::Ultra));
+        assert!(
+            ["kone", "", "tyon"]
+                .iter()
+                .all(|n| Model::named(n).is_none())
+        );
     }
 
     #[test]
