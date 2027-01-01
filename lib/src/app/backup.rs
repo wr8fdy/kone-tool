@@ -7,8 +7,8 @@ use anyhow::Result;
 
 use super::{Dialog, Message as AppMessage};
 use crate::backup::Backup;
-use crate::decode::slot_name;
-use crate::hid;
+use crate::decode::slot_name_on;
+use crate::hid::{self, Model};
 use crate::library::OnMouse;
 use crate::names::Names;
 use crate::whole::{self, Now, Place, Restore};
@@ -32,7 +32,9 @@ pub struct Question {
 }
 
 pub struct Page {
+    model: Model,
     dir: Option<PathBuf>,
+    /// Only those of this mouse.
     pub saved: Vec<Backup>,
     pub all_macros: bool,
     pub question: Option<Question>,
@@ -40,12 +42,13 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn open() -> Self {
-        Self::new(whole::default_dir().ok())
+    pub fn open(model: Model) -> Self {
+        Self::new(model, whole::default_dir().ok())
     }
 
-    pub fn new(dir: Option<PathBuf>) -> Self {
+    pub fn new(model: Model, dir: Option<PathBuf>) -> Self {
         let mut page = Self {
+            model,
             dir,
             saved: Vec::new(),
             all_macros: false,
@@ -63,7 +66,8 @@ impl Page {
             return;
         };
         match whole::list(dir) {
-            Ok((saved, bad)) => {
+            Ok((mut saved, bad)) => {
+                saved.retain(|b| b.model() == Some(self.model));
                 self.saved = saved;
                 if bad > 0 {
                     self.status = format!("{bad} files in {} can't be read.", dir.display());
@@ -85,12 +89,22 @@ impl Page {
         let missing = whole::missing(b);
         self.status = match self.save(b) {
             Err(e) => format!("Nothing was saved: {e:#}"),
+            Ok(()) if self.model == Model::Ultra => {
+                let mut status = "Saved all profiles and their names.".to_string();
+                if !missing.is_empty() {
+                    status += &format!(
+                        " The macros on {} can't be read from this mouse yet.",
+                        places(self.model, &missing)
+                    );
+                }
+                status
+            }
             Ok(()) if missing.is_empty() => {
                 format!("Saved everything, with {}.", macros(b.macros.len()))
             }
             Ok(()) => format!(
                 "Saved, but without the macros on {}. Start each with its button and use Save from mouse on the macros page, then back up again.",
-                places(&missing)
+                places(self.model, &missing)
             ),
         };
     }
@@ -102,7 +116,7 @@ impl Page {
                 "Restore the backup of {}?",
                 whole::date(q.backup.created_unix)
             ),
-            body: explain(&q.plan, names),
+            body: explain(self.model, &q.plan, names),
             action: "Restore",
             confirm: AppMessage::Backup(Message::Confirm),
             cancel: AppMessage::Backup(Message::Cancel),
@@ -111,9 +125,15 @@ impl Page {
 }
 
 /// A backup of what was just read.
-pub fn fresh(now: &Now, held: Option<&OnMouse>, names: &Names, reason: &str) -> Result<Backup> {
+pub fn fresh(
+    model: Model,
+    now: &Now,
+    held: Option<&OnMouse>,
+    names: &Names,
+    reason: &str,
+) -> Result<Backup> {
     let unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let mut b = Backup::new(&hid::find()?, unix);
+    let mut b = Backup::new(&hid::find_model(model)?, unix);
     now.fill(&mut b, held);
     b.names = names.all().clone();
     b.reason = reason.into();
@@ -137,15 +157,15 @@ pub fn macros(n: usize) -> String {
     }
 }
 
-fn places(all: &[Place]) -> String {
+fn places(model: Model, all: &[Place]) -> String {
     let names: Vec<_> = all
         .iter()
-        .map(|(p, slot)| format!("{} in profile {}", slot_name(*slot), p + 1))
+        .map(|(p, slot)| format!("{} in profile {}", slot_name_on(model, *slot), p + 1))
         .collect();
     names.join(", ")
 }
 
-fn explain(plan: &Restore, names: &Names) -> String {
+fn explain(model: Model, plan: &Restore, names: &Names) -> String {
     let mut body = if plan.profiles.is_empty() {
         "No profile changes.".to_string()
     } else {
@@ -161,13 +181,13 @@ fn explain(plan: &Restore, names: &Names) -> String {
     if !plan.unknown.is_empty() {
         body += &format!(
             "\n\nThe backup has no macro for {}. These buttons run whatever the mouse still has for them.",
-            places(&plan.unknown)
+            places(model, &plan.unknown)
         );
     }
     if !plan.lost.is_empty() {
         body += &format!(
             "\n\nThe macros on these buttons aren't saved on this PC and will be lost: {}.",
-            places(&plan.lost)
+            places(model, &plan.lost)
         );
     }
     body

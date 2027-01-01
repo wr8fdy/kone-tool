@@ -10,7 +10,9 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{BUTTONS_LEN, MACRO_LEN, SETTINGS_LEN, SLOTS};
+use crate::hid::Model;
+use crate::protocol::{BUTTONS_LEN, MACRO_LEN, SETTINGS_LEN};
+use crate::ultra;
 
 const FORMAT: u32 = 2;
 
@@ -122,6 +124,10 @@ impl Backup {
         }
     }
 
+    pub fn model(&self) -> Option<Model> {
+        Model::of((self.vendor, self.product))
+    }
+
     /// Keeps a successful read, or records why it failed.
     pub fn keep<T>(&mut self, what: &str, result: Result<T>) -> Option<T> {
         result
@@ -148,16 +154,21 @@ impl Backup {
             "unsupported backup format {}",
             backup.format
         );
+        let model = backup.model().unwrap_or(Model::Air);
+        let (settings, buttons) = match model {
+            Model::Air => (SETTINGS_LEN, BUTTONS_LEN),
+            Model::Ultra => (ultra::SETTINGS_LEN, ultra::BUTTONS_LEN),
+        };
         for p in &backup.profiles {
             let ok = |h: &Option<Hex>, len| h.as_ref().is_none_or(|h| h.0.len() == len);
             ensure!(
-                ok(&p.settings, SETTINGS_LEN) && ok(&p.buttons, BUTTONS_LEN),
+                ok(&p.settings, settings) && ok(&p.buttons, buttons),
                 "profile {} is damaged",
                 p.index
             );
         }
         let valid = |(i, m): (usize, &MacroRecord)| {
-            m.slot < SLOTS
+            m.slot < 2 * model.inputs()
                 && match (&m.data, m.same_as) {
                     (Some(d), None) => d.0.len() == MACRO_LEN,
                     (None, Some(other)) => other < i && backup.macros[other].data.is_some(),

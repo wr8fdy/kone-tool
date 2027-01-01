@@ -9,9 +9,10 @@ use anyhow::{Context, Result, ensure};
 use crate::actions::has_left_click;
 use crate::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
 use crate::decode::{macro_trigger, record};
+use crate::hid::Model;
 use crate::library::OnMouse;
 use crate::link::{Block, Command};
-use crate::protocol::{MACRO_LEN, PROFILES, SLOTS, check_block, checksum_ok, with_button};
+use crate::protocol::{MACRO_LEN, PROFILES, check_block, checksum_ok, with_button};
 use crate::settings::Settings;
 
 const LIFT_OFF: &str = "LiftOff";
@@ -24,19 +25,22 @@ pub type Place = (u8, u8);
 pub struct Now {
     pub tables: Vec<Vec<u8>>,
     pub settings: Vec<Vec<u8>>,
-    pub lift_off: u8,
+    /// `None` if this mouse has none that is known.
+    pub lift_off: Option<u8>,
 }
 
 impl Now {
     /// Adds it to an empty backup, with the macros known to be on the mouse:
     /// the mouse itself returns only the one that was started last.
     pub fn fill(&self, b: &mut Backup, held: Option<&OnMouse>) {
-        b.values.push(Value {
-            name: LIFT_OFF.into(),
-            data: Hex(vec![self.lift_off, 0]),
-        });
+        if let Some(height) = self.lift_off {
+            b.values.push(Value {
+                name: LIFT_OFF.into(),
+                data: Hex(vec![height, 0]),
+            });
+        }
         for (index, (table, settings)) in (0..).zip(self.tables.iter().zip(&self.settings)) {
-            for slot in (0..SLOTS).filter(|&s| macro_trigger(table, s).is_some()) {
+            for slot in slots(table).filter(|&s| macro_trigger(table, s).is_some()) {
                 if let Some(data) = held.and_then(|h| h.get(index, slot)) {
                     b.macros.push(MacroRecord {
                         profile: index,
@@ -54,6 +58,11 @@ impl Now {
         }
         b.complete = missing(b).is_empty();
     }
+}
+
+/// Both layers of a button table.
+fn slots(table: &[u8]) -> std::ops::Range<u8> {
+    0..2 * Model::of_table(table.len()).map_or(0, Model::inputs)
 }
 
 /// The macro of a button. Older backups can hold another one in its place,
@@ -75,7 +84,7 @@ pub fn missing(b: &Backup) -> Vec<Place> {
         .iter()
         .filter_map(|p| Some((p.index, &p.buttons.as_ref()?.0)));
     tables
-        .flat_map(|(p, table)| (0..SLOTS).map(move |s| (p, s, macro_trigger(table, s))))
+        .flat_map(|(p, table)| slots(table).map(move |s| (p, s, macro_trigger(table, s))))
         .filter(|(p, s, trigger)| trigger.is_some() && macro_at(b, (*p, *s)).is_none())
         .map(|(p, s, _)| (p, s))
         .collect()
@@ -105,13 +114,14 @@ pub fn plan(b: &Backup, now: &Now, held: Option<&OnMouse>, all_macros: bool) -> 
             let old = now.tables.get(usize::from(index)).context("not read")?;
             check_block(want, 0x07, index).context("damaged buttons in the backup")?;
             check_block(old, 0x07, index)?;
+            ensure!(want.len() == old.len(), "the backup is of another mouse");
             ensure!(
                 has_left_click(want),
                 "profile {} has no left click in the backup",
                 index + 1
             );
             let mut first = want.clone();
-            for slot in (0..SLOTS).filter(|&s| macro_trigger(want, s).is_some()) {
+            for slot in slots(want).filter(|&s| macro_trigger(want, s).is_some()) {
                 let place = (index, slot);
                 let known = held.and_then(|h| h.get(index, slot));
                 match macro_at(b, place) {
@@ -136,18 +146,20 @@ pub fn plan(b: &Backup, now: &Now, held: Option<&OnMouse>, all_macros: bool) -> 
             let old = now.settings.get(usize::from(index)).context("not read")?;
             Settings::new(want.clone()).context("damaged settings in the backup")?;
             ensure!(want[2] == index, "settings of another profile");
+            ensure!(want.len() == old.len(), "the backup is of another mouse");
             plan.write(Block::Settings, index, old, want.clone());
         }
     }
     let lift_off = b.values.iter().find(|v| v.name == LIFT_OFF);
     if let Some(&height) = lift_off.and_then(|v| v.data.0.first())
-        && height != now.lift_off
+        && let Some(before) = now.lift_off
+        && height != before
     {
         ensure!(height < 2, "no lift-off height {height}");
         plan.steps.push(Command::Write {
             block: Block::LiftOff,
             profile: 0,
-            old: vec![now.lift_off],
+            old: vec![before],
             new: vec![height],
         });
     }
@@ -261,7 +273,7 @@ mod tests {
         Now {
             tables,
             settings: (0..PROFILES).map(settings).collect(),
-            lift_off: 0,
+            lift_off: Some(0),
         }
     }
 
@@ -316,7 +328,7 @@ mod tests {
         let mut settings = Settings::new(now.settings[4].clone()).unwrap();
         settings.set_dpi(0, 1000);
         now.settings[4] = settings.bytes().to_vec();
-        now.lift_off = 1;
+        now.lift_off = Some(1);
         let p = plan(&b, &now, Some(&held), false).unwrap();
         assert_eq!(p.profiles, BTreeSet::from([1, 4]));
         assert_eq!((p.macros, p.lost.len()), (1, 0));
@@ -378,6 +390,43 @@ mod tests {
             data: Some(Hex(macro_of("a", 10))),
         });
         assert_eq!(missing(&b), [(1, 9)]);
+    }
+
+    #[test]
+    fn restores_the_ultra_but_not_onto_the_air() {
+        let now = |dpi| {
+            let of = |p: u8| {
+                let Hex(mut s) = crate::settings::tests::ULTRA.to_owned().try_into().unwrap();
+                s[2] = p;
+                set_checksum(&mut s);
+                let mut s = Settings::new(s).unwrap();
+                s.set_dpi(0, dpi);
+                s.bytes().to_vec()
+            };
+            let table = |p| {
+                let mut t = vec![0; crate::ultra::BUTTONS_LEN];
+                t[..3].copy_from_slice(&[0x07, crate::ultra::BUTTONS_LEN as u8, p]);
+                with_button(&t, 0, [0, 0, 1, 1])
+            };
+            Now {
+                tables: (0..PROFILES).map(table).collect(),
+                settings: (0..PROFILES).map(of).collect(),
+                lift_off: None,
+            }
+        };
+        let dir = dir("ultra");
+        let mut b = empty();
+        (b.vendor, b.product) = (0x1e7d, 0x2dd2);
+        now(400).fill(&mut b, None);
+        assert!(b.complete && b.values.is_empty());
+        save(&dir, &b).unwrap();
+        let b = list(&dir).unwrap().0.remove(0);
+        assert_eq!(b.model(), Some(Model::Ultra));
+        assert!(plan(&b, &now(400), None, true).unwrap().steps.is_empty());
+        let p = plan(&b, &now(800), None, false).unwrap();
+        assert_eq!((p.steps.len(), p.profiles.len()), (5, 5));
+        assert!(plan(&b, &mouse(&[]), None, false).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

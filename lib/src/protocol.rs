@@ -340,6 +340,10 @@ impl<T: Transport> Mouse<T> {
     /// care as `write_buttons`.
     pub fn write_settings(&mut self, profile: u8, new: &Settings) -> Result<Vec<u8>> {
         ensure!(profile < PROFILES, "no profile {profile}");
+        ensure!(
+            new.bytes().len() == SETTINGS_LEN,
+            "these are settings of another mouse"
+        );
         check_block(new.bytes(), 0x06, profile).context("new settings")?;
         let before = self.settings(profile)?;
         self.replace(CMD_SETTINGS, profile, new.bytes(), &before)?;
@@ -921,5 +925,14 @@ pub mod tests {
             };
             assert_eq!(r[4], expected);
         }
+    }
+
+    #[test]
+    fn refuses_settings_of_the_ultra() {
+        let mut mouse = Mouse::connect(Fake::default()).unwrap();
+        let crate::backup::Hex(data) = crate::settings::tests::ULTRA.to_owned().try_into().unwrap();
+        let settings = Settings::new(data).unwrap();
+        let error = mouse.write_settings(2, &settings).unwrap_err();
+        assert!(error.to_string().contains("another mouse"));
     }
 }

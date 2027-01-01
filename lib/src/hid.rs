@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::dock;
-use crate::protocol::{PROFILES, REPORT_LEN, Report, Transport};
+use crate::protocol::{BUTTONS_LEN, PROFILES, REPORT_LEN, Report, Transport};
 use crate::settings::STAGES;
+use crate::ultra;
 
 /// Kone XP Air connected by cable: ROCCAT and Turtle Beach branded IDs.
 const WIRED_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb2), (0x10f5, 0x5015)];
@@ -64,7 +65,16 @@ impl Model {
         }
     }
 
-    fn of(id: (u16, u16)) -> Option<Self> {
+    /// The mouse that a button table of this length is from.
+    pub fn of_table(len: usize) -> Option<Self> {
+        match len {
+            BUTTONS_LEN => Some(Self::Air),
+            ultra::BUTTONS_LEN => Some(Self::Ultra),
+            _ => None,
+        }
+    }
+
+    pub fn of(id: (u16, u16)) -> Option<Self> {
         if WIRED_IDS.contains(&id) || RECEIVER_IDS.contains(&id) {
             Some(Self::Air)
         } else {

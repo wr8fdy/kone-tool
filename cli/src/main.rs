@@ -510,6 +510,10 @@ fn saved_block(file: &Path, profile: u8, part: fn(&Profile) -> Option<&Hex>) -> 
         return fs::read(file).with_context(|| format!("reading {}", file.display()));
     }
     let backup = Backup::load(file)?;
+    ensure!(
+        backup.model() != Some(hid::Model::Ultra),
+        "this backup is of a Kone Pure Ultra; restore it in the settings window"
+    );
     let saved = backup.profiles.iter().find(|p| p.index == profile - 1);
     saved
         .and_then(part)
@@ -727,7 +731,7 @@ fn show(b: &Backup, events: bool) -> Result<()> {
             println!(
                 "    profile {}, {} ({trigger})",
                 m.profile + 1,
-                decode::slot_name(m.slot)
+                decode::slot_name_on(b.model().unwrap_or(hid::Model::Air), m.slot)
             );
         }
     }

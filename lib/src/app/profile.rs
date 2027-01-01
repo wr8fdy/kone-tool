@@ -2,7 +2,7 @@
 
 use super::{Dialog, Message as AppMessage};
 use crate::copy::{Parts, Plan};
-use crate::decode::slot_name;
+use crate::decode::slot_name_on;
 use crate::hid::Model;
 use crate::names::Names;
 
@@ -93,12 +93,12 @@ impl Page {
         self.status.clear();
     }
 
-    pub fn dialog(&self) -> Option<Dialog> {
+    pub fn dialog(&self, model: Model) -> Option<Dialog> {
         let q = self.question.as_ref()?;
         let to = self.names.label(q.to);
         Some(Dialog {
             title: format!("Copy \"{}\" to \"{to}\"?", self.names.label(q.from)),
-            body: explain(&q.plan, &to),
+            body: explain(model, &q.plan, &to),
             action: "Copy",
             confirm: AppMessage::Copy(Message::Confirm),
             cancel: AppMessage::Copy(Message::Cancel),
@@ -106,10 +106,10 @@ impl Page {
     }
 }
 
-fn explain(plan: &Plan, to: &str) -> String {
+fn explain(model: Model, plan: &Plan, to: &str) -> String {
     let mut body = format!("This replaces what \"{to}\" does now. Its old values are backed up.");
     let list = |slots: &[u8]| {
-        let names: Vec<String> = slots.iter().map(|s| slot_name(*s)).collect();
+        let names: Vec<String> = slots.iter().map(|s| slot_name_on(model, *s)).collect();
         names.join(", ")
     };
     match plan.macros.len() {

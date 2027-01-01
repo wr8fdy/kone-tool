@@ -1,5 +1,6 @@
 //! Turning button and macro records into something readable.
 
+use crate::hid::Model;
 use std::fmt;
 
 use crate::protocol::{MACRO_LEN, checksum_ok, set_checksum};
@@ -252,7 +253,12 @@ pub fn record(buttons: &[u8], slot: u8) -> [u8; 4] {
     ]
 }
 
+/// Of the Air.
 pub fn slot_name(slot: u8) -> String {
+    slot_name_on(Model::Air, slot)
+}
+
+pub fn slot_name_on(model: Model, slot: u8) -> String {
     const INPUTS: [&str; 15] = [
         "Left",
         "Right",
@@ -270,8 +276,24 @@ pub fn slot_name(slot: u8) -> String {
         "Easy-Shift",
         "Profile",
     ];
-    let layer = if slot >= 15 { " (Easy-Shift held)" } else { "" };
-    format!("{}{layer}", INPUTS[usize::from(slot % 15)])
+    const ULTRA: [&str; 9] = [
+        "Left",
+        "Right",
+        "Middle",
+        "Scroll up",
+        "Scroll down",
+        "Front thumb",
+        "Rear thumb",
+        "Front top",
+        "Rear top",
+    ];
+    let names = match model {
+        Model::Air => &INPUTS[..],
+        Model::Ultra => &ULTRA,
+    };
+    let shifted = usize::from(slot) >= names.len();
+    let layer = if shifted { " (Easy-Shift held)" } else { "" };
+    format!("{}{layer}", names[usize::from(slot) % names.len()])
 }
 
 /// HID keyboard usage, or one of the mouse's own codes for clicks.
@@ -472,6 +494,11 @@ mod tests {
         assert_eq!(macro_trigger(&b, 16), Some("toggle"));
         assert_eq!(macro_trigger(&b, 0), None);
         assert_eq!(slot_name(16), "Right (Easy-Shift held)");
+        let ultra = |slot| slot_name_on(Model::Ultra, slot);
+        assert_eq!(
+            (ultra(8), ultra(9)),
+            ("Rear top".into(), "Left (Easy-Shift held)".into())
+        );
     }
 
     #[test]

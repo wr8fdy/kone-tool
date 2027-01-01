@@ -291,6 +291,7 @@ impl cosmic::Application for App {
         let content = match self.session.page {
             Page::Profile => match self.session.state {
                 Some(state) => profile::view(
+                    self.model,
                     &self.session.profile,
                     state.profile,
                     state.enabled,
@@ -312,6 +313,7 @@ impl cosmic::Application for App {
             Page::Sensor | Page::Lights => self.tuning_view(),
             Page::Dock => dock::view(&self.session.dock, &self.dock_picker).map(Message::Dock),
             Page::Backup => backup::view(
+                self.model,
                 &self.session.backup,
                 self.session.state.is_some(),
                 self.session.restore_blocked(),
@@ -666,7 +668,7 @@ mod tests {
         let mut app = app();
         send(&mut app, Message::PickLight(Some(5)));
         assert_eq!(app.nav.iter().count(), PAGES.len());
-        for (model, pages) in [(Model::Ultra, 4), (Model::Air, PAGES.len())] {
+        for (model, pages) in [(Model::Ultra, 5), (Model::Air, PAGES.len())] {
             let commands = link::Commands::new(model).0;
             send(&mut app, Do(M::Mouse(Update::Started(commands))));
             send(&mut app, Do(M::Mouse(Update::Connected(Model::ALL.into()))));

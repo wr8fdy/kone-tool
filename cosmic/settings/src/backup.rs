@@ -10,10 +10,12 @@ use crate::{group, state};
 use kone::app::Work;
 use kone::app::backup::{Message, Page, macros};
 use kone::app::words::ago;
+use kone::hid::Model;
 use kone::whole;
 
 /// `blocked` says why nothing can be restored now.
 pub fn view<'a>(
+    model: Model,
     page: &'a Page,
     connected: bool,
     blocked: Option<&'static str>,
@@ -23,9 +25,12 @@ pub fn view<'a>(
     let save = widget::button::suggested("Back up now")
         .on_press_maybe(idle.then_some(Message::Save))
         .into();
-    let about = text::body(
-        "Saves all five profiles with their buttons, sensor and lights, the lift-off distance, your profile names, and the macros this PC knows. It takes about 12 seconds.",
-    );
+    let air = model == Model::Air;
+    let about = text::body(if air {
+        "Saves all five profiles with their buttons, sensor and lights, the lift-off distance, your profile names, and the macros this PC knows. It takes about 12 seconds."
+    } else {
+        "Saves all five profiles with their buttons, sensor and lights, and your profile names. Macros can't be read from this mouse yet."
+    });
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |d| d.as_secs());
@@ -38,6 +43,10 @@ pub fn view<'a>(
             0 => String::new(),
             n => format!(", {n} missing"),
         };
+        let content = match (air, missing.as_str()) {
+            (false, "") => "All profiles".into(),
+            _ => format!("{}{missing}", macros(b.macros.len())),
+        };
         let restore = (idle && blocked.is_none()).then_some(Message::Restore(i));
         rows.push(
             widget::row::with_children(vec![
@@ -48,7 +57,7 @@ pub fn view<'a>(
                 .width(Length::Fixed(150.0))
                 .into(),
                 widget::column::with_children(vec![
-                    text::body(format!("{}{missing}", macros(b.macros.len()))).into(),
+                    text::body(content).into(),
                     text::caption(b.reason.as_str()).into(),
                 ])
                 .width(Length::Fill)
@@ -65,13 +74,15 @@ pub fn view<'a>(
     if rows.is_empty() {
         rows.push(text::body("No backups yet.").into());
     } else {
-        rows.push(widget::divider::horizontal::light().into());
-        rows.push(
-            widget::checkbox(page.all_macros)
-                .label("Also write macros that seem to be on the mouse already")
-                .on_toggle(Message::AllMacros)
-                .into(),
-        );
+        if air {
+            rows.push(widget::divider::horizontal::light().into());
+            rows.push(
+                widget::checkbox(page.all_macros)
+                    .label("Also write macros that seem to be on the mouse already")
+                    .on_toggle(Message::AllMacros)
+                    .into(),
+            );
+        }
     }
     let rows = widget::column::with_children(rows).spacing(8);
 

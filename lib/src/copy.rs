@@ -1,13 +1,12 @@
 //! What to write to make one profile like another.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::actions::Record;
 use crate::decode::{macro_trigger, record};
+use crate::hid::Model;
 use crate::library::OnMouse;
-use crate::protocol::{
-    BUTTONS_LEN, MACRO_LEN, PROFILES, SLOTS, check_block, checksum_ok, set_checksum, with_button,
-};
+use crate::protocol::{MACRO_LEN, PROFILES, check_block, checksum_ok, set_checksum, with_button};
 use crate::settings::Settings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,13 +52,17 @@ pub fn plan(
     );
     let mut plan = Plan::default();
     if parts.buttons {
+        let model = Model::of_table(tables[0].len()).context("not a button table")?;
         for (table, profile) in tables.iter().zip([from, to]) {
-            ensure!(table.len() == BUTTONS_LEN, "not a button table");
+            ensure!(
+                Model::of_table(table.len()) == Some(model),
+                "not a button table"
+            );
             check_block(table, 0x07, profile)?;
         }
         let known = |profile, slot| held.and_then(|h| h.get(profile, slot));
         let mut new = tables[1].to_vec();
-        for slot in 0..SLOTS {
+        for slot in 0..2 * model.inputs() {
             let button = record(tables[0], slot);
             if macro_trigger(tables[0], slot).is_none() {
                 new = with_button(&new, slot, button);
@@ -80,7 +83,7 @@ pub fn plan(
         let source = Settings::new(settings[0].to_vec())?;
         let mut new = Settings::new(settings[1].to_vec())?;
         ensure!(
-            settings[0][2] == from && settings[1][2] == to,
+            settings[0][2] == from && settings[1][2] == to && source.model() == new.model(),
             "settings of other profiles"
         );
         if parts.sensor {
@@ -108,7 +111,8 @@ mod tests {
     use super::*;
     use crate::actions::{MACRO_HOLD, MACRO_TOGGLE, OFF};
     use crate::decode::Macro;
-    use crate::settings::tests::real;
+    use crate::protocol::BUTTONS_LEN;
+    use crate::settings::tests::{ULTRA, real};
     use crate::timers::{MacroFile, Timer};
 
     const ALL: Parts = Parts {
@@ -201,6 +205,38 @@ mod tests {
         assert_eq!(go(false, true), Some((false, true)));
         assert_eq!(go(true, true), Some((true, true)));
         assert_eq!(go(false, false), None);
+    }
+
+    #[test]
+    fn copies_a_profile_of_the_ultra() {
+        let table = |profile, slot, r| {
+            let mut t = vec![0; crate::ultra::BUTTONS_LEN];
+            t[..3].copy_from_slice(&[0x07, crate::ultra::BUTTONS_LEN as u8, profile]);
+            with_button(&with_button(&t, 0, CLICK), slot, r)
+        };
+        let crate::backup::Hex(target) = ULTRA.to_owned().try_into().unwrap();
+        let mut source = target.clone();
+        source[2] = 0;
+        set_checksum(&mut source);
+        let mut source = Settings::new(source).unwrap();
+        source.set_dpi(4, 5000);
+        source.set_light(2, [1, 2, 3]);
+        let tables = [table(0, 17, RIGHT), table(2, 3, RIGHT)];
+        let go = |tables: [&[u8]; 2]| {
+            let settings = [source.bytes(), &target];
+            plan(0, 2, ALL, tables, settings, None)
+        };
+        let p = go([&tables[0], &tables[1]]).unwrap();
+        assert_eq!(p.table, Some(table(2, 17, RIGHT)));
+        let new = Settings::new(p.settings.unwrap()).unwrap();
+        assert_eq!(
+            (new.dpi(4), new.light(2), new.bytes()[2]),
+            (5000, [1, 2, 3], 2)
+        );
+        // A macro made with Swarm stays where it is.
+        let p = go([&table(0, 5, MACRO_HOLD), &tables[1]]).unwrap();
+        assert_eq!((p.skipped, p.macros.len()), (vec![5], 0));
+        assert!(go([&tables[0], &super::tests::table(2, &[])]).is_err());
     }
 
     #[test]

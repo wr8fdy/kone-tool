@@ -7,9 +7,11 @@ use cosmic::widget::{self, text};
 use crate::{choice, group, state};
 use kone::app::Work;
 use kone::app::profile::{Message, Page, Part};
+use kone::hid::Model;
 
 /// `blocked` says why nothing can be copied now.
 pub fn view<'a>(
+    model: Model,
     page: &'a Page,
     shown: u8,
     enabled: u8,
@@ -29,8 +31,12 @@ pub fn view<'a>(
     let others = (0..enabled)
         .filter(|p| *p != shown)
         .map(|p| choice(page.names.label(p), Some(p) == to, Message::To(p)).into());
+    let buttons = match model {
+        Model::Air => "Buttons and macros",
+        Model::Ultra => "Buttons",
+    };
     let parts = [
-        ("Buttons and macros", page.parts.buttons, Part::Buttons),
+        (buttons, page.parts.buttons, Part::Buttons),
         ("Sensor", page.parts.sensor, Part::Sensor),
         ("Lights", page.parts.lights, Part::Lights),
     ];

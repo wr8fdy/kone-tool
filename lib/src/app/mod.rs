@@ -27,7 +27,7 @@ use crate::decode::record;
 use crate::hid::Model;
 use crate::link::{Block, Command, Commands, State, Update};
 use crate::notice;
-use crate::protocol::{BUTTONS_LEN, PROFILES, with_button};
+use crate::protocol::{PROFILES, with_button};
 use crate::settings::{self, Settings as Tuning};
 use crate::whole::{self, Now};
 
@@ -80,9 +80,9 @@ struct Reading {
 }
 
 /// Everything there is to read, for all profiles.
-fn all_keys() -> impl Iterator<Item = Key> {
+fn all_keys(model: Model) -> impl Iterator<Item = Key> {
     let profiles = (0..PROFILES).flat_map(|p| [(Block::Buttons, p), (Block::Settings, p)]);
-    profiles.chain([LIFT_OFF])
+    profiles.chain((model == Model::Air).then_some(LIFT_OFF))
 }
 
 /// About how much longer a macro takes than a table.
@@ -198,7 +198,7 @@ impl Session {
         Self {
             page: Page::Buttons,
             profile: profile::Page::open(Model::Air),
-            backup: backup::Page::open(),
+            backup: backup::Page::open(Model::Air),
             job: None,
             reading: None,
             macros: macros::Page::open(),
@@ -228,7 +228,7 @@ impl Session {
 
     /// Whether this mouse has anything to show there.
     pub fn has_page(&self, page: Page) -> bool {
-        self.model() == Model::Air || !matches!(page, Page::Macros | Page::Dock | Page::Backup)
+        self.model() == Model::Air || !matches!(page, Page::Macros | Page::Dock)
     }
 
     fn show(&mut self, model: Model) {
@@ -382,7 +382,7 @@ impl Session {
             cancel: Message::Stay,
         });
         leaving
-            .or_else(|| self.profile.dialog())
+            .or_else(|| self.profile.dialog(self.model()))
             .or_else(|| self.backup.dialog(&self.profile.names))
             .or_else(|| self.macros.dialog(self.state?.profile))
     }
@@ -458,9 +458,6 @@ impl Session {
 
     /// Why nothing can be copied now.
     pub fn copy_blocked(&self) -> Option<&'static str> {
-        if self.model() == Model::Ultra {
-            return Some("Profiles of the Kone Pure Ultra can't be copied yet.");
-        }
         let Some((from, to)) = self.copy_from_to() else {
             return Some("There is no other profile to copy to.");
         };
@@ -510,6 +507,8 @@ impl Session {
             Ok(plan) if plan.is_empty() => {
                 self.profile.status = if plan.skipped.is_empty() {
                     "They are already the same.".into()
+                } else if self.model() == Model::Ultra {
+                    "Only macros differ, and those can't be copied on this mouse yet.".into()
                 } else {
                     "Only macros differ, and those aren't saved on this PC. Start one, then use Save from mouse on the macros page.".into()
                 };
@@ -679,19 +678,22 @@ impl Session {
             label: "Reading the mouse",
             progress: Some(0.0),
         });
-        for (block, profile) in all_keys() {
+        for (block, profile) in all_keys(self.model()) {
             self.send(Command::Read(block, profile));
         }
     }
 
     /// Takes a piece for `read_all`, and goes on after the last one.
     fn piece_read(&mut self, key: Key, data: &[u8]) {
+        let model = self.model();
         let Some(reading) = &mut self.reading else {
             return;
         };
         reading.got.insert(key, data.to_vec());
-        let done = all_keys().filter(|k| reading.got.contains_key(k)).count();
-        let total = all_keys().count();
+        let done = all_keys(model)
+            .filter(|k| reading.got.contains_key(k))
+            .count();
+        let total = all_keys(model).count();
         if let Some(work) = &mut self.macro_work {
             work.progress = Some(done as f32 / total as f32);
         }
@@ -712,22 +714,19 @@ impl Session {
         let now = Now {
             tables: all(Block::Buttons),
             settings: all(Block::Settings),
-            lift_off: got
-                .get(&LIFT_OFF)
-                .and_then(|d| d.first().copied())
-                .unwrap_or_default(),
+            lift_off: got.get(&LIFT_OFF).and_then(|d| d.first().copied()),
         };
         let held = self.macros.held();
         let names = &self.profile.names;
         let Some(backup) = restore else {
-            match backup::fresh(&now, held, names, "") {
+            match backup::fresh(self.model(), &now, held, names, "") {
                 Ok(b) => self.backup.saved(&b),
                 Err(e) => self.backup.status = format!("Nothing was saved: {e:#}"),
             }
             return;
         };
         let plan = whole::plan(&backup, &now, held, self.backup.all_macros);
-        let before = backup::fresh(&now, held, names, "Before restoring");
+        let before = backup::fresh(self.model(), &now, held, names, "Before restoring");
         match plan.and_then(|plan| Ok((plan, before?))) {
             Ok((plan, _))
                 if plan.steps.is_empty() && backup::new_names(&backup, names).is_empty() =>
@@ -774,6 +773,7 @@ impl Session {
                 if model != self.model() {
                     self.gone("another mouse is shown");
                     self.profile = profile::Page::open(model);
+                    self.backup = backup::Page::open(model);
                     self.macros.stop();
                     self.macros.show_mouse(model);
                     self.input = 0;
@@ -999,12 +999,8 @@ fn rebase(block: Block, now: &[u8], old: &[u8], mine: &[u8]) -> Vec<u8> {
     match block {
         Block::Buttons => {
             let mut table = now.to_vec();
-            let model = if now.len() == BUTTONS_LEN {
-                Model::Air
-            } else {
-                Model::Ultra
-            };
-            for slot in 0..2 * model.inputs() {
+            let inputs = Model::of_table(now.len()).map_or(0, Model::inputs);
+            for slot in 0..2 * inputs {
                 if record(mine, slot) != record(old, slot) {
                     table = with_button(&table, slot, record(mine, slot));
                 }
@@ -1286,9 +1282,9 @@ mod tests {
         app.job = None;
         app.macro_work = None;
         let _ = receiver.try_iter().count();
-        app.backup = backup::Page::new(Some(dir.join("mouse")));
+        app.backup = backup::Page::new(Model::Air, Some(dir.join("mouse")));
         app.profile.rename(0, "one");
-        let mut held: BTreeMap<Key, Vec<u8>> = all_keys()
+        let mut held: BTreeMap<Key, Vec<u8>> = all_keys(Model::Air)
             .map(|(block, p)| {
                 let data = match block {
                     Block::Buttons => table(p, &[]),
@@ -1407,7 +1403,7 @@ mod tests {
         app.update(Message::Layer(true));
         assert_eq!(record(&table, app.slot()), [0, 0, 1, 1], "its own layer");
 
-        assert!(app.copy_blocked().is_some());
+        assert!(app.has_page(Page::Backup) && !app.has_page(Page::Macros));
         app.update(Message::Input(8));
         app.update(Message::Assign([0, 0x49, 0, 6]));
         // The mouse changed another button meanwhile.
