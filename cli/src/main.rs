@@ -7,12 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
+use kone::air::{Direct, Mouse, SLOTS};
 use kone::backup::{self, Backup, Hex, MacroRecord, Profile, Value};
 use kone::decode::{self, Macro};
 use kone::dock::{self, Lights};
 use kone::hid::{self, HidRaw, HidReports};
 use kone::library::{Backups, OnMouse};
-use kone::protocol::{self, Direct, Mouse, PROFILES, SLOTS};
+use kone::protocol::{self, PROFILES};
 use kone::settings::Settings;
 use kone::{actions, auto, timers, ultra, windows};
 

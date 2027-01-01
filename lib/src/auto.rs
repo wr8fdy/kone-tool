@@ -7,8 +7,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
+use crate::air::{Mouse, Transport};
 use crate::hid::{self, HidRaw};
-use crate::protocol::{Mouse, PROFILES, Transport};
+use crate::protocol::PROFILES;
 use crate::windows::Windows;
 
 /// Alt+Tab passes over other windows; wait until one stays active.
@@ -145,9 +146,25 @@ struct Borrowed {
     now: u8,
 }
 
+/// What `apply` needs of a mouse.
+trait Profiles {
+    fn active_profile(&mut self) -> Result<u8>;
+    fn set_profile(&mut self, profile: u8) -> Result<bool>;
+}
+
+impl<T: Transport> Profiles for Mouse<T> {
+    fn active_profile(&mut self) -> Result<u8> {
+        Mouse::active_profile(self)
+    }
+
+    fn set_profile(&mut self, profile: u8) -> Result<bool> {
+        Mouse::set_profile(self, profile)
+    }
+}
+
 /// Returns the new profile if it had to be changed. Numbers are 1 to 5.
-fn apply<T: Transport>(
-    mouse: &mut Mouse<T>,
+fn apply(
+    mouse: &mut impl Profiles,
     target: Option<u8>,
     borrowed: &mut Option<Borrowed>,
 ) -> Result<Option<u8>> {
@@ -184,7 +201,19 @@ pub fn switch(profile: u8) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::tests::Fake;
+
+    /// Only knows its active profile.
+    struct Fake(u8);
+
+    impl Profiles for Fake {
+        fn active_profile(&mut self) -> Result<u8> {
+            Ok(self.0)
+        }
+
+        fn set_profile(&mut self, profile: u8) -> Result<bool> {
+            Ok(std::mem::replace(&mut self.0, profile) != profile)
+        }
+    }
 
     #[test]
     fn unlisted_apps_get_the_default_if_there_is_one() {
@@ -200,7 +229,7 @@ mod tests {
 
     #[test]
     fn brings_back_the_earlier_profile() {
-        let mut mouse = Mouse::connect(Fake::default()).unwrap(); // on profile 3
+        let mut mouse = Fake(2);
         let mut b = None;
         assert_eq!(apply(&mut mouse, Some(1), &mut b).unwrap(), Some(1));
         assert_eq!(apply(&mut mouse, Some(2), &mut b).unwrap(), Some(2));

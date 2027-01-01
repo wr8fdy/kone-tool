@@ -1052,7 +1052,8 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{BUTTONS_LEN, with_button};
+    use crate::air::BUTTONS_LEN;
+    use crate::protocol::with_button;
 
     fn page(name: &str) -> Page {
         let dir = std::env::temp_dir().join(format!("kone-page-{name}-{}", std::process::id()));

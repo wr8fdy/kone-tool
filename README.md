@@ -150,7 +150,8 @@ Later ideas are in [docs/IDEAS.md](docs/IDEAS.md).
 
 | Folder | What it is |
 | --- | --- |
-| `lib/` | `kone`, a library without any GUI toolkit: the mouse, and all a window or a panel icon does except drawing |
+| `protocol/` | `kone-protocol`: finds the mice and the dock, and speaks their protocols |
+| `lib/` | `kone`, a library without any GUI toolkit: all a window or a panel icon does except drawing |
 | `cli/` | `kone-tool` |
 | `cosmic/` | The applet and the settings window for COSMIC: layout and input only |
 
@@ -189,7 +190,7 @@ didn't need the "software is running" flag for reading.
 
 The charging dock (`1e7d:2cb8` or `10f5:5019`) is a USB device of its own. Its
 lights are the 39-byte feature report 2, described by the first project above:
-see `lib/src/dock.rs`. Other reports, such as the factory reset, are never sent.
+see `protocol/src/dock.rs`. Other reports, such as the factory reset, are never sent.
 
 The Kone Pure Ultra (`1e7d:2dd2`) speaks the protocol of the Kain 120, described in
 https://github.com/crt0512/rockcat-swarm. Seen on a real one with firmware 1.06:
@@ -207,14 +208,14 @@ Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
   use mode `0x0702` (start and stop). `0x0701` (while held) and `0x0700` (once,
   with loop bytes `00 00 01 00`) work too.
 - Pauses run in ticks of 1/512 s, not in the milliseconds Swarm assumes. See
-  `Pause` in `lib/src/decode.rs`. Swarm's 150 ms pauses really last 119 ms.
+  `Pause` in `protocol/src/decode.rs`. Swarm's 150 ms pauses really last 119 ms.
 - The settings record (`0x46`) ends with one more colour, at bytes 73 to 75. The
   mouse shows it for a moment when it switches to the profile.
 - The settings record (`0x46`) holds the five DPI values twice, at bytes 7 and
   17, probably one set for each direction. The first project above describes the
   second set as unused. The window always writes both.
 - The record has seven lights. The first and the last don't light up anything;
-  `LIGHTS` in `lib/src/settings.rs` says where the others are.
+  `LIGHTS` in `protocol/src/settings.rs` says where the others are.
 - The DPI buttons change the stage in use, which the mouse announces, but
   apparently not the stage in the settings record.
 - After a write the new macro can be read back only once it has been started.

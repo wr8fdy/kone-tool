@@ -5,9 +5,10 @@
 
 use anyhow::{Result, ensure};
 
+use crate::air::SETTINGS_LEN;
 use crate::hid::Model;
-use crate::protocol::{SETTINGS_LEN, check_block, set_checksum};
 use crate::ultra;
+use crate::{check_block, set_checksum};
 
 pub const STAGES: usize = 5;
 pub const DPI_MIN: u16 = 50;
@@ -364,15 +365,9 @@ pub fn merge(now: &[u8], old: &[u8], new: &[u8]) -> Result<Settings> {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
-
-    /// Read from a real 1e7d:2cb2.
-    pub const REAL: &str = "064e0400001f0190012003b0044006800c90012003b0044006800c0000030106ff05ff0001ff00ff0002fff6ff3903fff6ff3904fff6ff3905fff6ff3906fff6ff3907000000000164f6ff39871b";
-
-    pub fn real() -> Vec<u8> {
-        crate::backup::Hex::try_from(REAL.to_owned()).unwrap().0
-    }
+    use crate::samples::{air_settings as real, ultra_settings};
 
     fn differing(a: &[u8], b: &[u8]) -> Vec<usize> {
         (0..SETTINGS_LEN - 2).filter(|&i| a[i] != b[i]).collect()
@@ -391,13 +386,9 @@ pub mod tests {
         assert_eq!(s.light(5), [0xf6, 0xff, 0x39]);
     }
 
-    /// Profile 3 of a real 1e7d:2dd2.
-    pub const ULTRA: &str = "063f0206061f0208001000180020004000080010001800200040000000030306\
-        ff0f0000ffff0000ffffff00ff3201ffff000088000000000000000000610b";
-
     #[test]
     fn reads_and_changes_a_record_of_the_ultra() {
-        let real = crate::backup::Hex::try_from(ULTRA.to_owned()).unwrap().0;
+        let real = ultra_settings();
         let mut s = Settings::new(real.clone()).unwrap();
         assert_eq!(s.model(), Model::Ultra);
         let dpi: Vec<u16> = (0..STAGES).map(|i| s.dpi(i)).collect();
@@ -428,7 +419,7 @@ pub mod tests {
         assert_eq!(changed, [46, 48, 49, 50]);
         let merged = merge(&real, &real, s.bytes()).unwrap();
         assert_eq!(merged, s);
-        assert!(merge(&real, &real, &super::tests::real()).is_err());
+        assert!(merge(&real, &real, &crate::samples::air_settings()).is_err());
     }
 
     #[test]

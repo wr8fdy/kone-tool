@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::settings::Settings;
+use crate::{MACRO_LEN, PROFILES, check_block, checksum_ok};
 
 pub const REPORT_ID: u8 = 0x06;
 pub const REPORT_LEN: usize = 30;
@@ -23,12 +24,10 @@ const TARGET_USB: u8 = 0;
 /// The mouse behind the receiver.
 const TARGET_WIRELESS: u8 = 1;
 
-pub const PROFILES: u8 = 5;
 /// 15 inputs on the normal layer, then the same 15 with Easy-Shift held.
 pub const SLOTS: u8 = 30;
 pub const SETTINGS_LEN: usize = 78;
 pub const BUTTONS_LEN: usize = 125;
-pub const MACRO_LEN: usize = 1043;
 
 /// Two steps that ask the receiver, not the mouse, whether a mouse is connected.
 const OP_LINK: [u8; 2] = [0x04, 0x05];
@@ -489,23 +488,6 @@ impl<T: Transport> Mouse<T> {
     }
 }
 
-/// Returns a copy of a button table with one entry replaced.
-pub fn with_button(table: &[u8], slot: u8, record: [u8; 4]) -> Vec<u8> {
-    let mut new = table.to_vec();
-    let at = 3 + 4 * usize::from(slot);
-    new[at..at + 4].copy_from_slice(&record);
-    set_checksum(&mut new);
-    new
-}
-
-pub fn set_checksum(data: &mut [u8]) {
-    let end = data.len() - 2;
-    let sum = data[..end]
-        .iter()
-        .fold(0u16, |s, &b| s.wrapping_add(b.into()));
-    data[end..].copy_from_slice(&sum.to_le_bytes());
-}
-
 impl<T: Transport> Drop for Mouse<T> {
     fn drop(&mut self) {
         if self.session
@@ -516,28 +498,10 @@ impl<T: Transport> Drop for Mouse<T> {
     }
 }
 
-pub(crate) fn check_block(data: &[u8], marker: u8, profile: u8) -> Result<()> {
-    ensure!(
-        data[..3] == [marker, data.len() as u8, profile],
-        "unexpected header {:02x?}",
-        &data[..3]
-    );
-    ensure!(checksum_ok(data), "bad checksum");
-    Ok(())
-}
-
-/// The last two bytes are the little-endian sum of all the others.
-pub fn checksum_ok(data: &[u8]) -> bool {
-    let Some((body, sum)) = data.split_last_chunk::<2>() else {
-        return false;
-    };
-    let actual = body.iter().fold(0u16, |s, &b| s.wrapping_add(b.into()));
-    actual == u16::from_le_bytes(*sum)
-}
-
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
+    use crate::{set_checksum, with_button};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -557,7 +521,7 @@ pub mod tests {
     }
 
     fn settings(profile: u8) -> Settings {
-        let mut d = crate::settings::tests::real();
+        let mut d = crate::samples::air_settings();
         d[2] = profile;
         set_checksum(&mut d);
         Settings::new(d).unwrap()
@@ -930,7 +894,7 @@ pub mod tests {
     #[test]
     fn refuses_settings_of_the_ultra() {
         let mut mouse = Mouse::connect(Fake::default()).unwrap();
-        let crate::backup::Hex(data) = crate::settings::tests::ULTRA.to_owned().try_into().unwrap();
+        let data = crate::samples::ultra_settings();
         let settings = Settings::new(data).unwrap();
         let error = mouse.write_settings(2, &settings).unwrap_err();
         assert!(error.to_string().contains("another mouse"));

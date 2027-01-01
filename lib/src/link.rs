@@ -8,13 +8,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, ensure};
 
 use crate::actions::{Record, has_left_click};
+use crate::air::{Asleep, Direct, Mouse};
 use crate::backup;
 use crate::decode::{Macro, macro_trigger, record};
 use crate::dock::{self, Lights};
 use crate::hid::{self, DeviceInfo, Event, Events, HidRaw, HidReports, Model};
 use crate::library;
 use crate::notice;
-use crate::protocol::{Asleep, Direct, Mouse, with_button};
+use crate::protocol::with_button;
 use crate::settings;
 use crate::ultra;
 
@@ -656,7 +657,7 @@ mod tests {
 
     #[test]
     fn changes_the_ultra() {
-        let crate::backup::Hex(held) = settings::tests::ULTRA.to_owned().try_into().unwrap();
+        let held = crate::protocol::samples::ultra_settings();
         let mut mouse = Holding(held.clone(), 0);
         let saved = std::cell::RefCell::new(Vec::new());
         let mut run = |command| {

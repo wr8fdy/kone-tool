@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::actions::has_left_click;
 use crate::dock::Transport;
 use crate::hid::Model;
-use crate::protocol::{MACRO_LEN, PROFILES, checksum_ok};
+use crate::{MACRO_LEN, PROFILES, checksum_ok};
 
 pub const SETTINGS_LEN: usize = 63;
 pub const BUTTONS_LEN: usize = 77;
@@ -232,7 +232,7 @@ fn wait_ready(mouse: &mut impl Transport) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{set_checksum, with_button};
+    use crate::{set_checksum, with_button};
 
     #[derive(Default)]
     struct Fake {

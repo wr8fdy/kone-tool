@@ -8,10 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 
+use crate::air::SLOTS;
 use crate::backup;
 use crate::decode::Macro;
 use crate::hid::Model;
-use crate::protocol::{MACRO_LEN, PROFILES, SLOTS};
+use crate::protocol::{MACRO_LEN, PROFILES};
 use crate::timers::MacroFile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1118,7 +1118,7 @@ mod tests {
     }
 
     fn table(profile: u8, buttons: &[(u8, Record)]) -> Vec<u8> {
-        let mut table = vec![0; crate::protocol::BUTTONS_LEN];
+        let mut table = vec![0; crate::air::BUTTONS_LEN];
         table[..3].copy_from_slice(&[0x07, 125, profile]);
         let click = with_button(&table, 0, [0, 0, 1, 1]);
         let add = |t: Vec<u8>, &(slot, r): &(u8, Record)| with_button(&t, slot, r);
@@ -1396,8 +1396,7 @@ mod tests {
         let sent: Vec<_> = receiver.try_iter().collect();
         assert_eq!(sent, [read(Block::Buttons), read(Block::Settings)]);
 
-        let hex = crate::settings::tests::ULTRA.to_owned();
-        let crate::backup::Hex(data) = hex.try_into().unwrap();
+        let data = crate::protocol::samples::ultra_settings();
         app.mouse(Update::Data(Block::Settings, 2, data));
         let mut table = vec![0; crate::ultra::BUTTONS_LEN];
         table[3 + 4 * 9 + 2..][..2].copy_from_slice(&[1, 1]);

@@ -248,9 +248,10 @@ pub fn date(unix: u64) -> String {
 mod tests {
     use super::*;
     use crate::actions::{MACRO_HOLD, MACRO_TOGGLE, Record};
+    use crate::air::BUTTONS_LEN;
     use crate::hid::DeviceInfo;
-    use crate::protocol::{BUTTONS_LEN, set_checksum};
-    use crate::settings::tests::real;
+    use crate::protocol::samples::air_settings as real;
+    use crate::protocol::set_checksum;
     use crate::timers::{MacroFile, Timer};
 
     fn table(profile: u8, buttons: &[(u8, Record)]) -> Vec<u8> {
@@ -396,7 +397,7 @@ mod tests {
     fn restores_the_ultra_but_not_onto_the_air() {
         let now = |dpi| {
             let of = |p: u8| {
-                let Hex(mut s) = crate::settings::tests::ULTRA.to_owned().try_into().unwrap();
+                let mut s = crate::protocol::samples::ultra_settings();
                 s[2] = p;
                 set_checksum(&mut s);
                 let mut s = Settings::new(s).unwrap();

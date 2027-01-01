@@ -3,7 +3,7 @@ name = "kone"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "Talks to ROCCAT Kone mice, and holds everything a settings window needs except drawing it"
+description = "Holds everything a settings window needs except drawing it"
 
 [features]
 # Switching profiles by the active window. Needs a Wayland session on COSMIC.
@@ -11,6 +11,7 @@ auto = ["dep:cosmic-protocols", "dep:toml", "dep:wayland-client", "dep:wayland-p
 
 [dependencies]
 anyhow = "1.0.105"
+kone-protocol = { path = "../protocol" }
 libc = "0.2.192"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -19,3 +20,6 @@ cosmic-protocols = { version = "0.2.0", features = ["client"], optional = true }
 toml = { version = "1.2.3", optional = true }
 wayland-client = { version = "0.31.15", optional = true }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"], optional = true }
+
+[dev-dependencies]
+kone-protocol = { path = "../protocol", features = ["samples"] }

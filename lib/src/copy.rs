@@ -110,9 +110,9 @@ fn moved(data: &[u8], to: u8) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::actions::{MACRO_HOLD, MACRO_TOGGLE, OFF};
+    use crate::air::BUTTONS_LEN;
     use crate::decode::Macro;
-    use crate::protocol::BUTTONS_LEN;
-    use crate::settings::tests::{ULTRA, real};
+    use crate::protocol::samples::{air_settings as real, ultra_settings};
     use crate::timers::{MacroFile, Timer};
 
     const ALL: Parts = Parts {
@@ -214,7 +214,7 @@ mod tests {
             t[..3].copy_from_slice(&[0x07, crate::ultra::BUTTONS_LEN as u8, profile]);
             with_button(&with_button(&t, 0, CLICK), slot, r)
         };
-        let crate::backup::Hex(target) = ULTRA.to_owned().try_into().unwrap();
+        let target = ultra_settings();
         let mut source = target.clone();
         source[2] = 0;
         set_checksum(&mut source);

@@ -163,18 +163,9 @@ fn finish(dock: &mut impl Transport) -> Result<()> {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
-
-    /// The factory setting, from the protocol notes.
-    pub fn factory() -> Vec<u8> {
-        let mut data = vec![REPORT, 0];
-        for rgb in [[255, 0, 0], [125, 0, 0], [255, 255, 0], [0, 125, 255]] {
-            data.extend([9, 18, 255, 0, rgb[0], rgb[1], rgb[2], 0]);
-        }
-        data.resize(LEN, 0);
-        data
-    }
+    use crate::samples::dock_lights as factory;
 
     struct Fake {
         held: Vec<u8>,

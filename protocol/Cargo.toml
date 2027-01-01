@@ -1,0 +1,14 @@
+[package]
+name = "kone-protocol"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Finds ROCCAT Kone mice on Linux and speaks their protocols"
+
+[features]
+# Records of real devices, for tests.
+samples = []
+
+[dependencies]
+anyhow = "1.0.105"
+libc = "0.2.192"

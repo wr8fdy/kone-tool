@@ -3030,6 +3030,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cosmic-protocols 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "kone-protocol",
  "libc",
  "serde",
  "serde_json",
@@ -3045,6 +3046,14 @@ dependencies = [
  "futures",
  "kone",
  "libcosmic",
+]
+
+[[package]]
+name = "kone-protocol"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
 ]
 
 [[package]]

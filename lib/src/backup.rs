@@ -10,8 +10,9 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::air::{BUTTONS_LEN, SETTINGS_LEN};
 use crate::hid::Model;
-use crate::protocol::{BUTTONS_LEN, MACRO_LEN, SETTINGS_LEN};
+use crate::protocol::MACRO_LEN;
 use crate::ultra;
 
 const FORMAT: u32 = 2;

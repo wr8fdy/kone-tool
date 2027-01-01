@@ -1,6 +1,6 @@
 [workspace]
-members = ["lib", "cli", "cosmic/applet", "cosmic/settings"]
+members = ["protocol", "lib", "cli", "cosmic/applet", "cosmic/settings"]
 # The COSMIC programs need many more packages, so plain `cargo build` leaves
 # them out.
-default-members = ["lib", "cli"]
+default-members = ["protocol", "lib", "cli"]
 resolver = "3"

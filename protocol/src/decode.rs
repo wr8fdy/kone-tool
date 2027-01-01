@@ -3,7 +3,7 @@
 use crate::hid::Model;
 use std::fmt;
 
-use crate::protocol::{MACRO_LEN, checksum_ok, set_checksum};
+use crate::{MACRO_LEN, checksum_ok, set_checksum};
 
 const EVENTS: std::ops::Range<usize> = 81..1041;
 /// Bytes for events; the last two stay zero to mark the end.
@@ -385,7 +385,11 @@ pub fn key_code(name: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::tests::with_checksum;
+
+    fn with_checksum(mut data: Vec<u8>) -> Vec<u8> {
+        crate::set_checksum(&mut data);
+        data
+    }
 
     fn record(playback: [u8; 4], stream: &[u8]) -> Vec<u8> {
         let mut d = vec![0; MACRO_LEN];

@@ -169,7 +169,7 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dock::tests::factory;
+    use crate::protocol::samples::dock_lights as factory;
 
     #[test]
     fn edits_undoes_and_applies() {

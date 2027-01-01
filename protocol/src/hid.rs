@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::PROFILES;
+use crate::air::{BUTTONS_LEN, REPORT_LEN, Report, Transport};
 use crate::dock;
-use crate::protocol::{BUTTONS_LEN, PROFILES, REPORT_LEN, Report, Transport};
 use crate::settings::STAGES;
 use crate::ultra;
 
@@ -432,7 +433,7 @@ impl Transport for HidRaw {
 
     fn receive(&mut self) -> Result<Report> {
         let mut buf = [0; REPORT_LEN];
-        buf[0] = crate::protocol::REPORT_ID;
+        buf[0] = crate::air::REPORT_ID;
         let n =
             feature_ioctl(&self.file, GET_FEATURE, &mut buf).context("reading feature report")?;
         if n < 5 {
