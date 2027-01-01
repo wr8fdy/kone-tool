@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::actions::{MACRO_HOLD, MACRO_TOGGLE};
 use crate::decode::Macro;
 use crate::hid::{HidRaw, contains};
 use crate::model::Spec;
@@ -72,7 +73,9 @@ pub static SPEC: Spec = Spec {
     macro_slots: &[
         9, 10, 5, 6, 7, 8, 11, 12, 2, 24, 25, 20, 21, 22, 23, 26, 27, 17,
     ],
-    toggle_in_macro: false,
+    macro_toggle: MACRO_TOGGLE,
+    macro_hold: MACRO_HOLD,
+    play_in_macro: false,
     tells_macros: false,
     macro_seconds: Some(15),
 

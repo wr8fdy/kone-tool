@@ -6,6 +6,7 @@
 
 use anyhow::Result;
 
+use crate::actions::Record;
 use crate::hid::DeviceInfo;
 use crate::mouse::Mouse;
 use crate::{air, ultra};
@@ -49,9 +50,13 @@ pub struct Spec {
     /// Buttons that may hold a macro, the most useful first. Without the plain
     /// clicks and scrolling, which are easy to miss, and Easy-Shift itself.
     pub macro_slots: &'static [u8],
-    /// The macro itself says whether a press starts and stops its loop. Otherwise
-    /// the button's record does.
-    pub toggle_in_macro: bool,
+    /// What a button's record says to loop its macro from one press to the next,
+    /// and while it is held.
+    pub macro_toggle: Record,
+    pub macro_hold: Record,
+    /// Macros can say which of the two they are for. So it is chosen with the
+    /// macro, and its button follows.
+    pub play_in_macro: bool,
     /// The macro of any button can be read, and not only the one that was
     /// started last.
     pub tells_macros: bool,

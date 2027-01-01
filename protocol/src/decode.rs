@@ -1,5 +1,6 @@
 //! Turning button and macro records into something readable.
 
+use crate::actions::{MACRO_ONCE, Record};
 use crate::hid::Model;
 use std::fmt;
 
@@ -27,7 +28,7 @@ pub struct Macro {
 pub enum Playback {
     Repeat(u16),
     WhilePressed,
-    /// Until the next press. Only for mice with `Spec::toggle_in_macro`.
+    /// Until the next press. Only for mice with `Spec::play_in_macro`.
     UntilPressed,
     Unknown(u16, u16),
 }
@@ -234,11 +235,14 @@ fn events(stream: &[u8]) -> Result<(Vec<Event>, u16), &'static str> {
 
 /// How a button starts its macro, or `None` if it isn't assigned to one.
 pub fn macro_trigger(buttons: &[u8], slot: u8) -> Option<&'static str> {
-    match action(buttons, slot) {
-        0x0700 => Some("play once"),
-        0x0701 => Some("while held"),
-        0x0702 => Some("toggle"),
-        _ => None,
+    let spec = Model::of_table(buttons.len()).unwrap_or(Model::Air).spec();
+    let is = |r: Record| action(buttons, slot) == u16::from_le_bytes([r[2], r[3]]);
+    if is(MACRO_ONCE) {
+        Some("play once")
+    } else if is(spec.macro_hold) {
+        Some("while held")
+    } else {
+        is(spec.macro_toggle).then_some("toggle")
     }
 }
 
@@ -471,6 +475,13 @@ mod tests {
         b[3 + 4 * 16..][..4].copy_from_slice(&[0, 1, 0x02, 0x07]);
         assert_eq!(macro_trigger(&b, 16), Some("toggle"));
         assert_eq!(macro_trigger(&b, 0), None);
+
+        // Tried on a real one.
+        let b = vec![0; crate::ultra::BUTTONS_LEN];
+        for (code, name) in [(0, "play once"), (1, "toggle"), (2, "while held")] {
+            let b = crate::with_button(&b, 6, [0, 1, code, 7]);
+            assert_eq!(macro_trigger(&b, 6), Some(name));
+        }
         assert_eq!(slot_name(16), "Right (Easy-Shift held)");
         let ultra = |slot| slot_name_on(Model::Ultra, slot);
         assert_eq!(

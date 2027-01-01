@@ -181,8 +181,8 @@ impl<'a> View<'a> {
             return (list, page);
         };
         let play = match trigger {
-            _ if m.playback == Playback::UntilPressed => Play::Toggle,
             "while held" => Play::Hold,
+            "play once" if m.playback == Playback::UntilPressed => Play::Toggle,
             "play once" => Play::Once,
             _ => Play::Toggle,
         };

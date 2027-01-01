@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use super::recorder::Recorder;
 use super::words::place;
 use super::{Dialog, Message as AppMessage};
-use crate::actions::{self, Record};
+use crate::actions::{self, Group, Record};
 use crate::decode::{Macro, Playback, macro_trigger};
 use crate::hid::Model;
 use crate::library::{self, Backups, Content, Entry, Library, OnMouse, Saved};
@@ -405,6 +405,36 @@ impl Page {
             .as_ref()
             .and_then(|m| m.name(profile, slot))
             .map_or_else(|| "Macro, name unknown".into(), |n| format!("Macro: {n}"))
+    }
+
+    /// What a button's record must be for its macro to play as chosen with it.
+    /// Only for mice with `Spec::play_in_macro`.
+    fn button(&self, profile: u8, slot: u8) -> Record {
+        let held = self.on_mouse.as_ref().and_then(|m| m.get(profile, slot));
+        let play = match held.and_then(|data| Macro::decode(data).ok()) {
+            Some(m) if m.playback == Playback::UntilPressed => Play::Toggle,
+            Some(m) if m.playback == Playback::WhilePressed => Play::Hold,
+            _ => Play::Once,
+        };
+        play.button(self.model)
+    }
+
+    /// What can be chosen for a button that does `now`: each with its name, and
+    /// whether it is the present one.
+    pub fn choices(
+        &self,
+        group: Group,
+        (profile, slot): (u8, u8),
+        now: Record,
+    ) -> Vec<(Record, String, bool)> {
+        if group == Group::Macro && self.model.spec().play_in_macro {
+            let action = self.button(profile, slot);
+            return vec![(action, "Macro".into(), now[3] == action[3])];
+        }
+        let choices = group.choices_for(self.model).into_iter();
+        choices
+            .map(|r| (r, actions::describe(r), r == now))
+            .collect()
     }
 
     /// Preselects the button that was selected on the buttons page.
@@ -1325,7 +1355,7 @@ mod tests {
         let Some(Request::Write { data, button }) = asked else {
             panic!("{}", page.status)
         };
-        assert_eq!((button, &data[3..5]), (actions::MACRO_ONCE, &[4, 8][..]));
+        assert_eq!((button, &data[3..5]), ([0, 1, 1, 7], &[4, 8][..]));
         let m = Macro::decode(&data).unwrap();
         assert_eq!(m.playback, Playback::UntilPressed);
         assert!(!page.unsaved(), "the file is for every mouse");
@@ -1349,7 +1379,8 @@ mod tests {
             page.library.as_mut().unwrap().delete(0).unwrap();
         }
         for (play, loops, button) in [
-            (Play::Hold, [1, 0, 0, 0], actions::MACRO_HOLD),
+            (Play::Toggle, [2, 0, 0, 0], [0, 1, 1, 7]),
+            (Play::Hold, [1, 0, 0, 0], [0, 1, 2, 7]),
             (Play::Once, [0, 0, 1, 0], actions::MACRO_ONCE),
         ] {
             page.update(Message::New, 4, None);
@@ -1361,6 +1392,10 @@ mod tests {
                 panic!("{}", page.status)
             };
             assert_eq!((&data[77..81], b), (&loops[..], button));
+            // The buttons page offers the same for it.
+            page.copied(&data);
+            let offered = page.choices(Group::Macro, (4, 8), [0, 0, 2, 2]);
+            assert_eq!(offered, [(button, "Macro".to_owned(), false)]);
         }
         // Nothing was written, so `data` is still the last one known.
         page.copied(&data);

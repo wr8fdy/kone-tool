@@ -15,7 +15,7 @@ use cosmic::widget::color_picker::ColorPickerUpdate;
 use cosmic::widget::{self, icon, nav_bar, svg, text, text_editor};
 use cosmic::{ApplicationExt, Element, executor, theme};
 
-use kone::actions::{self, Group};
+use kone::actions::Group;
 use kone::app::dock::{Change as DockChange, Message as DockDo};
 use kone::app::drawing::{self, Spot};
 use kone::app::tuning::{Change, Message as Tune};
@@ -491,22 +491,20 @@ impl App {
             .spacing(6)
             // Keeps the scrollbar off the buttons.
             .padding([0, 14, 0, 0]);
-        for pair in self.session.group.choices_for(self.model).chunks(2) {
+        let place = (profile, self.session.slot());
+        let choices = self.session.macros.choices(self.session.group, place, now);
+        for pair in choices.chunks(2) {
             let mut row = widget::row::with_capacity(2).spacing(6);
-            for &action in pair {
-                let button = choice(
-                    actions::describe(action),
-                    action == now,
-                    Do(M::Assign(action)),
-                );
+            for (action, name, chosen) in pair {
+                let button = choice(name.clone(), *chosen, Do(M::Assign(*action)));
                 row = row.push(button.width(Length::Fill));
             }
             list = list.push(row);
         }
         if self.session.group == Group::Macro {
             list = list.push(text::body(
-                if self.model.spec().toggle_in_macro {
-                    "Runs the macro stored for this button. One that a press starts and stops does so with either choice. The macros page puts another macro on it."
+                if self.model.spec().play_in_macro {
+                    "Runs the macro stored for this button. Choose the macro, and how it plays, on the macros page."
                 } else {
                     "Runs the macro stored for this button. The macros page puts another macro on it, also one that runs once per press."
                 },

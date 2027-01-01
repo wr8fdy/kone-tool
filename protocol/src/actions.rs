@@ -9,8 +9,9 @@ use crate::hid::Model;
 pub type Record = [u8; 4];
 
 pub const OFF: Record = [0; 4];
-// These run the macro in the button's own slot.
-/// Press once to start, again to stop. Not on mice with `Spec::toggle_in_macro`.
+// These run the macro in the button's own slot. The first two are named after
+// what they do on the Air; see `Spec::macro_toggle`.
+/// Press once to start, again to stop.
 pub const MACRO_TOGGLE: Record = [0, 1, 0x02, 0x07];
 /// Runs for as long as the button is held.
 pub const MACRO_HOLD: Record = [0, 1, 0x01, 0x07];
@@ -132,11 +133,12 @@ impl Group {
             })
     }
 
-    /// What is offered for this mouse: only what works on it.
+    /// What is offered for this mouse: only what works on it. With
+    /// `Spec::play_in_macro` the one for macros stands for all of them.
     pub fn choices_for(self, model: Model) -> Vec<Record> {
         let spec = model.spec();
-        if self == Self::Macro && spec.toggle_in_macro {
-            return vec![MACRO_ONCE, MACRO_HOLD];
+        if self == Self::Macro && spec.play_in_macro {
+            return vec![MACRO_ONCE];
         }
         let mut choices = self.choices();
         if !spec.media_keys {
@@ -246,10 +248,7 @@ mod tests {
 
     #[test]
     fn offers_the_ultra_only_what_should_work() {
-        assert_eq!(
-            Group::Macro.choices_for(Model::Ultra),
-            [MACRO_ONCE, MACRO_HOLD]
-        );
+        assert_eq!(Group::Macro.choices_for(Model::Ultra), [MACRO_ONCE]);
         let media = Group::Media.choices_for(Model::Ultra);
         let names: Vec<_> = media.into_iter().map(describe).collect();
         assert_eq!(names, ["Volume up", "Volume down"]);

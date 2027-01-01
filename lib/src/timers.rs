@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::actions::{MACRO_HOLD, MACRO_ONCE, MACRO_TOGGLE, Record};
+use crate::actions::{MACRO_ONCE, Record};
 use crate::decode::{
     EVENTS_LEN, Event, Macro, Pause, Playback, TICKS_PER_SECOND, key_code, key_name,
 };
@@ -58,7 +58,7 @@ impl Play {
     /// What the macro says about it on this mouse.
     pub fn playback(self, model: Model) -> Playback {
         match self {
-            Self::Toggle if model.spec().toggle_in_macro => Playback::UntilPressed,
+            Self::Toggle if model.spec().play_in_macro => Playback::UntilPressed,
             Self::Toggle | Self::Hold => Playback::WhilePressed,
             Self::Once => Playback::Repeat(1),
         }
@@ -66,9 +66,8 @@ impl Play {
 
     pub fn button(self, model: Model) -> Record {
         match self {
-            Self::Toggle if model.spec().toggle_in_macro => MACRO_ONCE,
-            Self::Toggle => MACRO_TOGGLE,
-            Self::Hold => MACRO_HOLD,
+            Self::Toggle => model.spec().macro_toggle,
+            Self::Hold => model.spec().macro_hold,
             Self::Once => MACRO_ONCE,
         }
     }

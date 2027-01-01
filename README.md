@@ -205,11 +205,13 @@ settings have 63 bytes, and the button table has 77, for nine inputs on two laye
 The applet and the settings window support it. It tells
 which macros it holds, and loops them too, although this is stored differently:
 
-- Loop bytes `02 00 00 00` in the macro start and stop it by a press, if the
-  button's mode is `0x0700` or `0x0701`. `0x0702`, which does this on the Air,
-  didn't start and stop any kind of macro.
-- Loop bytes `01 00 00 00` with `0x0701` run it while the button is held.
-- Loop bytes `00 00 n 00` with `0x0700` run it n times.
+- The button's mode `0x0701` starts and stops a macro, and `0x0702` runs it
+  while the button is held: the other way round than on the Air. Both loop any
+  macro.
+- `0x0700` runs a macro as often as its loop bytes `00 00 n 00` say. With
+  `01 00 00 00` or `02 00 00 00` it loops until the next press.
+- This tool writes `02 00 00 00` into macros to start and stop, and
+  `01 00 00 00` into those to hold, to tell them apart.
 
 Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
 

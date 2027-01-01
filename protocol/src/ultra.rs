@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::actions::has_left_click;
+use crate::actions::{MACRO_HOLD, MACRO_TOGGLE};
 use crate::hid::{HidReports, Reports, contains};
 use crate::model::{Model, Spec};
 use crate::mouse::{Block, Mouse, Progress, State};
@@ -56,7 +57,10 @@ pub static SPEC: Spec = Spec {
     media_keys: false,
 
     macro_slots: &[7, 8, 5, 6, 2, 16, 17, 14, 15, 11],
-    toggle_in_macro: true,
+    // The other way round than on the Air.
+    macro_toggle: MACRO_HOLD,
+    macro_hold: MACRO_TOGGLE,
+    play_in_macro: true,
     tells_macros: true,
     macro_seconds: None,
 

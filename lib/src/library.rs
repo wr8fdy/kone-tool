@@ -67,9 +67,9 @@ impl Entry {
     /// As a file, which can be edited.
     pub fn file(&self) -> Result<MacroFile> {
         let mut file = self.content.file()?;
-        // Without `toggle_in_macro` this can be either, and is mostly a toggle.
+        // Without `play_in_macro` this can be either, and is mostly a toggle.
         if matches!(self.content, Content::Record(_))
-            && self.origin().spec().toggle_in_macro
+            && self.origin().spec().play_in_macro
             && self.content.build()?.playback == Playback::WhilePressed
         {
             file.play = Play::Hold;
