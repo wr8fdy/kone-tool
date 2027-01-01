@@ -47,6 +47,10 @@ impl Picker {
 
     /// Shows the colour that the settings hold now.
     pub fn follow(&mut self, s: &Settings) {
+        // Another effect can show fewer lights.
+        self.light = self
+            .light
+            .filter(|light| s.lights().iter().any(|(i, _)| i == light));
         self.show(s.light(self.light.unwrap_or(s.lights()[0].0)));
     }
 
@@ -210,7 +214,7 @@ fn light_effects<'a>(s: &Settings) -> Vec<Element<'a, Message>> {
             if air {
                 "AIMO, Colour wave and Battery level choose colours by themselves."
             } else {
-                "AIMO and Colour wave choose colours by themselves."
+                "Only AIMO and Colour wave show more than one colour."
             },
             effects(s.effects(), effect, |e| Do(Tune::Set(Change::Effect(e)))),
         ),
@@ -255,14 +259,20 @@ fn light_effects<'a>(s: &Settings) -> Vec<Element<'a, Message>> {
 }
 
 fn light_colours<'a>(s: &Settings, picker: &'a Picker) -> Vec<Element<'a, Message>> {
-    let mut swatches = widget::column::with_capacity(3).spacing(6).push(
-        choice(
-            "All lights",
-            picker.light.is_none(),
-            Message::PickLight(None),
-        )
-        .width(Length::Fill),
-    );
+    if s.lights().len() == 1 {
+        return vec![
+            text::title4("Colour").into(),
+            text::caption("This effect uses one colour for the whole mouse.").into(),
+            picker.view(Message::Picker),
+        ];
+    }
+    let (all, hint) = match s.model() {
+        Model::Air => ("All lights", "Neighbouring lights blend where they meet."),
+        Model::Ultra => ("All colours", "The other effects only use colour 1."),
+    };
+    let mut swatches = widget::column::with_capacity(3)
+        .spacing(6)
+        .push(choice(all, picker.light.is_none(), Message::PickLight(None)).width(Length::Fill));
     // The wheel has a row of its own, so that the others are where they are
     // on the mouse.
     let (wheel, body) = s.lights().split_at(1);
@@ -279,11 +289,7 @@ fn light_colours<'a>(s: &Settings, picker: &'a Picker) -> Vec<Element<'a, Messag
     }
     vec![
         text::title4("Colours").into(),
-        text::caption(match s.model() {
-            Model::Air => "Neighbouring lights blend where they meet.",
-            Model::Ultra => "It isn't known yet which light is where.",
-        })
-        .into(),
+        text::caption(hint).into(),
         swatches.into(),
         picker.view(Message::Picker),
     ]
@@ -418,6 +424,25 @@ mod tests {
         for bad in ["0aff10", "#0aff1", "#+aff10", "#äff10", ""] {
             assert_eq!(parse_hex(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn picker_forgets_a_light_the_effect_does_not_show() {
+        let mut ultra = vec![0; 63];
+        ultra[..2].copy_from_slice(&[6, 63]);
+        // All stages on, each with 400 DPI, which is held twice.
+        ultra[5] = 0x1f;
+        ultra[7..27].copy_from_slice(&[8, 0].repeat(10));
+        kone::protocol::set_checksum(&mut ultra);
+        let mut s = Settings::new(ultra).unwrap();
+        s.set_light(0, [1, 2, 3]);
+        s.set_effect(10);
+        let mut p = Picker::new(Some(2), [0; 3]);
+        p.follow(&s);
+        assert_eq!(p.light, Some(2));
+        s.set_effect(1);
+        p.follow(&s);
+        assert_eq!((p.light, p.colour), (None, [1, 2, 3]));
     }
 
     #[test]

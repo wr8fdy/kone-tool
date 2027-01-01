@@ -32,8 +32,9 @@ pub const LIGHTS: [(usize, &str); 5] = [
     (5, "Bottom right"),
 ];
 
-/// It isn't known yet where these are.
-const ULTRA_LIGHTS: [(usize, &str); 3] = [(0, "Light 1"), (1, "Light 2"), (2, "Light 3")];
+/// Only the effects in `ULTRA_MANY_COLOURS` show more than the first one.
+const ULTRA_LIGHTS: [(usize, &str); 3] = [(0, "Colour 1"), (1, "Colour 2"), (2, "Colour 3")];
+const ULTRA_MANY_COLOURS: [u8; 2] = [9, 10];
 
 /// What the lights do, by stored value.
 pub const EFFECTS: [(u8, &str); 8] = [
@@ -144,11 +145,13 @@ impl Settings {
         }
     }
 
-    /// The lights that can be coloured, with their place in the record.
+    /// The lights whose colour shows with the effect in use, with their place in
+    /// the record.
     pub fn lights(&self) -> &'static [(usize, &'static str)] {
         match self.model() {
             Model::Air => &LIGHTS,
-            Model::Ultra => &ULTRA_LIGHTS,
+            Model::Ultra if ULTRA_MANY_COLOURS.contains(&self.effect()) => &ULTRA_LIGHTS,
+            Model::Ultra => &ULTRA_LIGHTS[..1],
         }
     }
 
@@ -404,6 +407,17 @@ pub mod tests {
         );
         assert_eq!(s.main_colour(), Some([0, 0, 255]));
 
+        assert_eq!(s.lights().len(), 1);
+        for (effect, lights) in [(9, 3), (10, 3), (1, 1)] {
+            s.set_effect(effect);
+            assert_eq!(s.lights().len(), lights);
+        }
+        // The other two are the same, but this effect doesn't show them.
+        s.set_light(1, [9, 9, 9]);
+        s.set_light(2, [9, 9, 9]);
+        assert_eq!(s.main_colour(), Some([0, 0, 255]));
+
+        let mut s = Settings::new(real.clone()).unwrap();
         s.set_dpi(0, 60_000);
         assert_eq!(s.dpi(0), 16_000);
         s.set_dpi(0, 400);
