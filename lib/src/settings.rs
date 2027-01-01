@@ -1,20 +1,26 @@
-//! Sensor and lighting settings of one profile, a 78-byte record.
+//! Sensor and lighting settings of one profile. The Air's record has 78 bytes
+//! and the Ultra's 63; what both have is in the same places.
 //!
 //! Only the known fields can be changed; everything else stays as it was read.
 
 use anyhow::{Result, ensure};
 
+use crate::hid::Model;
 use crate::protocol::{SETTINGS_LEN, check_block, set_checksum};
+use crate::ultra;
 
 pub const STAGES: usize = 5;
 pub const DPI_MIN: u16 = 50;
+/// Of the Air; see `Settings::dpi_max`.
 pub const DPI_MAX: u16 = 19_000;
+/// Taken from the Kain 120, which has the same record.
+const ULTRA_DPI_MAX: u16 = 16_000;
 pub const DPI_STEP: u16 = 50;
 /// Times per second that the mouse reports its position, by stored value.
 pub const RATES: [u16; 4] = [125, 250, 500, 1000];
 pub const MAX_SPEED: u8 = 8;
 pub const MAX_IDLE_MINUTES: u8 = 30;
-/// Where each light is on the mouse, by its place in the record. The first and
+/// Where each light of the Air is, by its place in the record. The first and
 /// the last one stored don't light up anything.
 pub const LIGHTS: [(usize, &str); 5] = [
     (1, "Wheel"),
@@ -23,6 +29,9 @@ pub const LIGHTS: [(usize, &str); 5] = [
     (4, "Bottom left"),
     (5, "Bottom right"),
 ];
+
+/// It isn't known yet where these are.
+const ULTRA_LIGHTS: [(usize, &str); 3] = [(0, "Light 1"), (1, "Light 2"), (2, "Light 3")];
 
 /// What the lights do, by stored value.
 pub const EFFECTS: [(u8, &str); 8] = [
@@ -34,6 +43,14 @@ pub const EFFECTS: [(u8, &str); 8] = [
     (9, "AIMO"),
     (10, "Colour wave"),
     (19, "Battery level"),
+];
+const ULTRA_EFFECTS: [(u8, &str); 6] = [
+    (1, "Steady"),
+    (2, "Blink"),
+    (3, "Breathing"),
+    (4, "Heartbeat"),
+    (9, "AIMO"),
+    (10, "Colour wave"),
 ];
 /// These choose the colours by themselves.
 const OWN_COLOURS: [u8; 3] = [9, 10, 19];
@@ -72,13 +89,16 @@ pub struct Settings(Vec<u8>);
 
 impl Settings {
     pub fn new(data: Vec<u8>) -> Result<Self> {
-        ensure!(data.len() == SETTINGS_LEN, "not a settings record");
+        ensure!(
+            [SETTINGS_LEN, ultra::SETTINGS_LEN].contains(&data.len()),
+            "not a settings record"
+        );
         check_block(&data, 0x06, data[2])?;
         let new = Self(data);
         for i in 0..STAGES {
             let dpi = new.dpi(i);
             ensure!(
-                (DPI_MIN..=DPI_MAX).contains(&dpi) && dpi.is_multiple_of(DPI_STEP),
+                (DPI_MIN..=new.dpi_max()).contains(&dpi) && dpi.is_multiple_of(DPI_STEP),
                 "stage {} has an impossible DPI, {dpi}",
                 i + 1
             );
@@ -100,6 +120,44 @@ impl Settings {
         &self.0
     }
 
+    pub fn model(&self) -> Model {
+        if self.0.len() == SETTINGS_LEN {
+            Model::Air
+        } else {
+            Model::Ultra
+        }
+    }
+
+    pub fn dpi_max(&self) -> u16 {
+        match self.model() {
+            Model::Air => DPI_MAX,
+            Model::Ultra => ULTRA_DPI_MAX,
+        }
+    }
+
+    /// The lights that can be coloured, with their place in the record.
+    pub fn lights(&self) -> &'static [(usize, &'static str)] {
+        match self.model() {
+            Model::Air => &LIGHTS,
+            Model::Ultra => &ULTRA_LIGHTS,
+        }
+    }
+
+    pub fn effects(&self) -> &'static [(u8, &'static str)] {
+        match self.model() {
+            Model::Air => &EFFECTS,
+            Model::Ultra => &ULTRA_EFFECTS,
+        }
+    }
+
+    /// How much DPI one step of the stored number is.
+    fn dpi_unit(&self) -> u16 {
+        match self.model() {
+            Model::Air => 1,
+            Model::Ultra => DPI_STEP,
+        }
+    }
+
     fn set(&mut self, at: usize, value: u8) {
         self.0[at] = value;
         set_checksum(&mut self.0);
@@ -107,13 +165,14 @@ impl Settings {
 
     pub fn dpi(&self, stage: usize) -> u16 {
         let at = DPI + 2 * stage;
-        u16::from_le_bytes([self.0[at], self.0[at + 1]])
+        let stored = u16::from_le_bytes([self.0[at], self.0[at + 1]]);
+        stored.saturating_mul(self.dpi_unit())
     }
 
     /// Rounds to what the sensor can do.
     pub fn set_dpi(&mut self, stage: usize, dpi: u16) {
-        let steps = (dpi.clamp(DPI_MIN, DPI_MAX) + DPI_STEP / 2) / DPI_STEP;
-        let value = (steps * DPI_STEP).to_le_bytes();
+        let steps = (dpi.clamp(DPI_MIN, self.dpi_max()) + DPI_STEP / 2) / DPI_STEP;
+        let value = (steps * DPI_STEP / self.dpi_unit()).to_le_bytes();
         // The published notes describe the second copy as unused and zero.
         let copied = self.0[DPI_COPY..DPI_COPY + 2 * STAGES] != [0; 2 * STAGES];
         let places = if copied { &[DPI, DPI_COPY][..] } else { &[DPI] };
@@ -219,7 +278,7 @@ impl Settings {
     }
 
     pub fn copy_lights(&mut self, from: &Self) {
-        self.copy(from, EFFECT..SETTINGS_LEN - 2);
+        self.copy(from, EFFECT..self.0.len() - 2);
     }
 
     fn copy(&mut self, from: &Self, part: std::ops::Range<usize>) {
@@ -230,14 +289,15 @@ impl Settings {
     /// The colour that most of the lights have, or else the wheel's. `None` if
     /// the lights are off or choose their colours by themselves.
     pub fn main_colour(&self) -> Option<[u8; 3]> {
-        if self.brightness() == 0 || OWN_COLOURS.contains(&self.effect()) {
+        if self.brightness() == 0 || self.effect() == 0 || OWN_COLOURS.contains(&self.effect()) {
             return None;
         }
         self.common_colour()
     }
 
     fn common_colour(&self) -> Option<[u8; 3]> {
-        let lit: Vec<_> = LIGHTS
+        let lit: Vec<_> = self
+            .lights()
             .iter()
             .map(|&(light, _)| self.light(light))
             .filter(|rgb| *rgb != [0; 3])
@@ -253,7 +313,9 @@ impl Settings {
         let at = LIGHT + 5 * light + 1;
         self.0[at] = 0xff;
         self.0[at + 1..at + 4].copy_from_slice(&rgb);
-        if let Some(common) = self.common_colour() {
+        if self.model() == Model::Air
+            && let Some(common) = self.common_colour()
+        {
             self.0[SWITCH_COLOUR..SWITCH_COLOUR + 3].copy_from_slice(&common);
         }
         set_checksum(&mut self.0);
@@ -264,11 +326,13 @@ impl Settings {
 /// own buttons change the DPI stage and the brightness too.
 pub fn merge(now: &[u8], old: &[u8], new: &[u8]) -> Result<Settings> {
     ensure!(
-        [now, old, new].iter().all(|r| r.len() == SETTINGS_LEN) && now[2] == new[2],
+        [now, old, new].iter().all(|r| r.len() == now.len())
+            && now.len() > STAGE
+            && now[2] == new[2],
         "not settings of the same profile"
     );
     let mut merged = now.to_vec();
-    for i in 0..SETTINGS_LEN {
+    for i in 0..now.len() {
         if new[i] != old[i] {
             merged[i] = new[i];
         }
@@ -307,6 +371,36 @@ pub mod tests {
         assert_eq!((s.idle_minutes(), s.idle_effect()), (5, STAY_ON));
         assert_eq!(s.light(0), [0, 255, 0]);
         assert_eq!(s.light(5), [0xf6, 0xff, 0x39]);
+    }
+
+    /// Profile 3 of a real 1e7d:2dd2.
+    pub const ULTRA: &str = "063f0206061f0208001000180020004000080010001800200040000000030306\
+        ff0f0000ffff0000ffffff00ff3201ffff000088000000000000000000610b";
+
+    #[test]
+    fn reads_and_changes_a_record_of_the_ultra() {
+        let real = crate::backup::Hex::try_from(ULTRA.to_owned()).unwrap().0;
+        let mut s = Settings::new(real.clone()).unwrap();
+        assert_eq!(s.model(), Model::Ultra);
+        let dpi: Vec<u16> = (0..STAGES).map(|i| s.dpi(i)).collect();
+        assert_eq!(dpi, [400, 800, 1200, 1600, 3200]);
+        assert_eq!((s.stage(), RATES[s.rate()], s.effect()), (2, 1000, 3));
+        assert_eq!(
+            [0, 1, 2].map(|i| s.light(i)),
+            [[0, 0, 255], [0, 255, 0x32], [255, 0, 0]]
+        );
+        assert_eq!(s.main_colour(), Some([0, 0, 255]));
+
+        s.set_dpi(0, 60_000);
+        assert_eq!(s.dpi(0), 16_000);
+        s.set_dpi(0, 400);
+        assert_eq!(s.bytes(), real);
+        s.set_light(2, [1, 2, 3]);
+        let changed: Vec<_> = (0..61).filter(|&i| s.bytes()[i] != real[i]).collect();
+        assert_eq!(changed, [48, 49, 50]);
+        let merged = merge(&real, &real, s.bytes()).unwrap();
+        assert_eq!(merged, s);
+        assert!(merge(&real, &real, &super::tests::real()).is_err());
     }
 
     #[test]

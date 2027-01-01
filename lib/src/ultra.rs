@@ -17,13 +17,6 @@ use crate::protocol::{PROFILES, checksum_ok};
 pub const SETTINGS_LEN: usize = 63;
 pub const BUTTONS_LEN: usize = 77;
 
-const EFFECT: usize = 30;
-const BRIGHTNESS: usize = 32;
-/// Three lights with 5 bytes each: a palette number, brightness, red, green, blue.
-const LIGHT: usize = 36;
-/// AIMO and the colour wave choose their colours by themselves.
-const OWN_COLOURS: [u8; 2] = [9, 10];
-
 const CONTROL: u8 = 4;
 const CONTROL_LEN: usize = 4;
 const BUSY: u8 = 3;
@@ -102,21 +95,6 @@ pub fn active_profile(mouse: &mut impl Transport) -> Result<(u8, u8)> {
     Ok((active, count))
 }
 
-/// The colour to show for a profile's settings. `None` if the lights are off or
-/// have no colour of their own.
-pub fn main_colour(settings: &[u8]) -> Option<[u8; 3]> {
-    if settings.len() != SETTINGS_LEN
-        || settings[BRIGHTNESS] == 0
-        || settings[EFFECT] == 0
-        || OWN_COLOURS.contains(&settings[EFFECT])
-    {
-        return None;
-    }
-    let lights = settings[LIGHT..].chunks(5).take(3);
-    let mut lit = lights.filter(|l| l[1] != 0).map(|l| [l[2], l[3], l[4]]);
-    lit.find(|rgb| *rgb != [0; 3])
-}
-
 fn wait_ready(mouse: &mut impl Transport) -> Result<()> {
     for _ in 0..POLLS {
         mouse.wait(DELAY);
@@ -190,19 +168,6 @@ mod tests {
         let buttons = block(&mut mouse, Block::Buttons, 4).unwrap();
         assert_eq!(buttons[..3], [7, 77, 4]);
         assert_eq!(mouse.sent, [[4, 1, 0x80, 0], [4, 4, 0x90, 0]]);
-    }
-
-    #[test]
-    fn finds_the_colour_of_the_lights() {
-        // Read from a real one.
-        let steady = "063f0406061f02080010001800200040000800100018002000400000000301\
-            06ff0f000015ff0f0fff15ff0f0fff15ff0f0fff000000000000000000004109";
-        let crate::backup::Hex(mut data) = steady.to_owned().try_into().unwrap();
-        assert!(checksum_ok(&data));
-        assert_eq!(main_colour(&data), Some([0x0f, 0x0f, 0xff]));
-        data[EFFECT] = 9;
-        assert_eq!(main_colour(&data), None);
-        assert_eq!(main_colour(&[]), None);
     }
 
     #[test]

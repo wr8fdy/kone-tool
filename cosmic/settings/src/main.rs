@@ -49,6 +49,8 @@ const PAGES: [(&str, &str, Page); 7] = [
 struct App {
     core: Core,
     nav: nav_bar::Model,
+    /// The mouse that the sidebar and the titles are for.
+    model: Model,
     session: Session,
     picker: tuning::Picker,
     dock_picker: tuning::Picker,
@@ -79,6 +81,17 @@ impl From<tuning::Message> for Message {
 impl App {
     fn tune(&mut self, message: Tune) {
         self.session.update(M::Tuning(message));
+    }
+
+    fn titles(&mut self) -> Task<Message> {
+        // With several mice, the list of them is in its place.
+        let several = self.session.connected.len() > 1;
+        let name = self.model.name();
+        self.set_header_title(if several { "" } else { name }.into());
+        match self.core.main_window_id() {
+            Some(id) => self.set_window_title(name.into(), id),
+            None => Task::none(),
+        }
     }
 
     /// Brings the widgets with a state of their own in line with the session.
@@ -126,28 +139,17 @@ impl cosmic::Application for App {
     }
 
     fn init(core: Core, (): ()) -> (Self, Task<Message>) {
-        let nav = PAGES
-            .iter()
-            .fold(nav_bar::Model::builder(), |nav, &(name, image, page)| {
-                nav.insert(|item| {
-                    item.text(name)
-                        .icon(icon::from_name(image).size(16).icon())
-                        .data(page)
-                })
-            });
+        let session = Session::open();
         let mut app = Self {
             core,
-            nav: nav.build(),
-            session: Session::open(),
+            nav: sidebar(&session),
+            model: session.model(),
+            session,
             picker: tuning::Picker::new(None, [0; 3]),
             dock_picker: tuning::Picker::new(None, [0; 3]),
             editor: text_editor::Content::new(),
         };
-        app.set_header_title("Kone XP Air".into());
-        let title = match app.core.main_window_id() {
-            Some(id) => app.set_window_title("Kone XP Air".into(), id),
-            None => Task::none(),
-        };
+        let title = app.titles();
         app.follow();
         (app, title)
     }
@@ -166,8 +168,7 @@ impl cosmic::Application for App {
     fn subscription(&self) -> Subscription<Message> {
         let mouse = Subscription::run(|| {
             let (sender, receiver) = futures::channel::mpsc::unbounded();
-            // The pages know only the Air so far.
-            link::start(&[Model::Air], move |update| {
+            link::start(&Model::ALL, move |update| {
                 sender.unbounded_send(update).is_ok()
             });
             receiver
@@ -182,6 +183,7 @@ impl cosmic::Application for App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let mut task = Task::none();
+        let connected = self.session.connected.len();
         match message {
             Do(message) => self.session.update(message),
             Message::PickLight(light) => {
@@ -225,8 +227,30 @@ impl cosmic::Application for App {
                 }
             }
         }
+        if self.model != self.session.model() || connected != self.session.connected.len() {
+            self.model = self.session.model();
+            self.nav = sidebar(&self.session);
+            // The light it changes may not exist on this mouse.
+            self.picker = tuning::Picker::new(None, [0; 3]);
+            task = Task::batch([task, self.titles()]);
+        }
         self.follow();
         task
+    }
+
+    fn header_start(&self) -> Vec<Element<'_, Message>> {
+        let models = &self.session.connected;
+        if models.len() < 2 {
+            return Vec::new();
+        }
+        // It can't be changed while the mouse is being written.
+        if self.session.work().is_some() {
+            return vec![text::heading(self.model.name()).into()];
+        }
+        let names: Vec<_> = models.iter().map(|m| m.name()).collect();
+        let shown = models.iter().position(|m| *m == self.model);
+        let all = models.clone();
+        vec![widget::dropdown(names, shown, move |i| Do(M::Show(all[i]))).into()]
     }
 
     fn header_center(&self) -> Vec<Element<'_, Message>> {
@@ -236,7 +260,10 @@ impl cosmic::Application for App {
         (0..state.enabled)
             .map(|p| {
                 let on = p == state.profile;
-                choice(self.session.profile.names.label(p), on, Do(M::Profile(p))).into()
+                let switch = self.session.read_only().is_none();
+                choice(self.session.profile.names.label(p), on, Do(M::Profile(p)))
+                    .on_press_maybe(switch.then_some(Do(M::Profile(p))))
+                    .into()
             })
             .collect()
     }
@@ -378,10 +405,9 @@ impl App {
                 .align_y(Alignment::Center)
                 .into()
         };
-        let [left, right] =
-            [&drawing::LEFT[..], &drawing::RIGHT[..]].map(|spots| self.labels(spots, table));
+        let [left, right] = drawing::spots(self.model).map(|spots| self.labels(spots, table));
         let labels: Element<_> = if picture {
-            let picture = drawing::svg(self.session.input, &accent()).into_bytes();
+            let picture = drawing::svg(self.model, self.session.input, &accent()).into_bytes();
             let picture = svg(svg::Handle::from_memory(picture))
                 .width(Length::Fixed(drawing::WIDTH))
                 .height(Length::Fixed(drawing::HEIGHT));
@@ -441,9 +467,9 @@ impl App {
             .session
             .macros
             .describe(profile, self.session.slot(), now);
-        let name = drawing::LEFT
-            .iter()
-            .chain(&drawing::RIGHT)
+        let name = drawing::spots(self.model)
+            .into_iter()
+            .flatten()
             .find(|s| s.slot == self.session.input)
             .map_or("", |s| s.name);
         let layer = if self.session.shifted {
@@ -451,6 +477,14 @@ impl App {
         } else {
             "Now"
         };
+        let title = text::title4(name);
+        let now_text = text::body(format!("{layer}: {name_now}"));
+        if self.session.read_only().is_some() {
+            return widget::column::with_children(vec![title.into(), now_text.into()])
+                .spacing(12)
+                .width(Length::Fixed(CHOICES))
+                .into();
+        }
         let mut groups = widget::column::with_capacity(2).spacing(6);
         for part in Group::ALL.chunks(3) {
             let buttons = part
@@ -483,8 +517,8 @@ impl App {
                 .push(widget::button::standard("Open macros").on_press(Do(M::Page(Page::Macros))));
         }
         widget::column::with_children(vec![
-            text::title4(name).into(),
-            text::body(format!("{layer}: {name_now}")).into(),
+            title.into(),
+            now_text.into(),
             groups.into(),
             widget::scrollable(list).height(Length::Fill).into(),
         ])
@@ -494,6 +528,9 @@ impl App {
     }
 
     fn save_bar(&self) -> Element<'_, Message> {
+        if let Some(why) = self.session.read_only() {
+            return text::body(why).into();
+        }
         let undo = self.session.can_undo().then_some(Do(M::Undo));
         let apply = self.session.can_apply().then_some(Do(M::Apply));
         widget::row::with_children(vec![
@@ -507,6 +544,18 @@ impl App {
         .align_y(Alignment::Center)
         .into()
     }
+}
+
+fn sidebar(session: &Session) -> nav_bar::Model {
+    let pages = PAGES.iter().filter(|p| session.has_page(p.2));
+    let nav = pages.fold(nav_bar::Model::builder(), |nav, &(name, image, page)| {
+        nav.insert(|item| {
+            item.text(name)
+                .icon(icon::from_name(image).size(16).icon())
+                .data(page)
+        })
+    });
+    nav.build()
 }
 
 /// A titled box, with buttons next to the title and a note below.
@@ -620,6 +669,21 @@ mod tests {
         send(&mut app, own(Macro::Revert));
         assert_eq!(app.editor.text().trim(), "1 every 1000 ms");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_sidebar_and_the_picker_follow_the_mouse() {
+        let mut app = app();
+        send(&mut app, Message::PickLight(Some(5)));
+        assert_eq!(app.nav.iter().count(), PAGES.len());
+        for (model, pages) in [(Model::Ultra, 5), (Model::Air, PAGES.len())] {
+            let commands = link::Commands::new(model).0;
+            send(&mut app, Do(M::Mouse(Update::Started(commands))));
+            send(&mut app, Do(M::Mouse(Update::Connected(Model::ALL.into()))));
+            assert_eq!((app.model, app.picker.light), (model, None));
+            assert_eq!(app.nav.iter().count(), pages);
+            assert_eq!(cosmic::Application::header_start(&app).len(), 1);
+        }
     }
 
     #[test]

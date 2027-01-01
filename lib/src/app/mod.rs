@@ -26,14 +26,12 @@ use crate::copy;
 use crate::decode::record;
 use crate::hid::Model;
 use crate::link::{Block, Command, Commands, State, Update};
+use crate::notice;
 use crate::protocol::{PROFILES, SLOTS, with_button};
 use crate::settings::{self, Settings as Tuning};
 use crate::whole::{self, Now};
 
-/// First slot of the layer that is active while Easy-Shift is held.
-pub const SHIFTED: u8 = 15;
-pub const NO_MOUSE: &str =
-    "No mouse found. Connect the Kone XP Air with its cable or its wireless receiver.";
+pub const NO_MOUSE: &str = "No mouse found. Connect a Kone XP Air with its cable or its wireless receiver, or a Kone Pure Ultra.";
 pub const ASLEEP: &str = "The mouse is asleep or switched off. Move it to wake it up.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +131,11 @@ pub struct Dialog {
 pub enum Message {
     /// What `link::start` reports.
     Mouse(Update),
+    /// Show another mouse. Asks first if changes would be lost.
+    Show(Model),
+    /// The answers to that.
+    Leave,
+    Stay,
     /// Show another page.
     Page(Page),
     Copy(profile::Message),
@@ -165,6 +168,10 @@ pub struct Session {
     /// What is being done with a macro, and how much of it is done.
     macro_work: Option<Work>,
     commands: Option<Commands>,
+    /// The mice to choose from.
+    pub connected: Vec<Model>,
+    /// The mouse to show next, once the user agrees to lose the changes.
+    leaving: Option<Model>,
     /// `None` while no mouse is connected.
     pub state: Option<State>,
     /// As the mouse holds it, and as edited here.
@@ -198,6 +205,8 @@ impl Session {
             dock: dock::Page::default(),
             macro_work: None,
             commands: None,
+            connected: Vec::new(),
+            leaving: None,
             state: None,
             saved: BTreeMap::new(),
             edited: BTreeMap::new(),
@@ -212,9 +221,50 @@ impl Session {
         }
     }
 
+    /// The mouse that is shown.
+    pub fn model(&self) -> Model {
+        self.commands.as_ref().map_or(Model::Air, Commands::model)
+    }
+
+    /// Why nothing can be changed on this mouse at all.
+    pub fn read_only(&self) -> Option<&'static str> {
+        (self.model() == Model::Ultra).then_some("The Kone Pure Ultra can only be viewed so far.")
+    }
+
+    /// Whether this mouse has anything to show there.
+    pub fn has_page(&self, page: Page) -> bool {
+        self.model() == Model::Air || !matches!(page, Page::Macros | Page::Backup)
+    }
+
+    fn show(&mut self, model: Model) {
+        self.leaving = None;
+        self.send(Command::Choose(model));
+        if let Err(e) = notice::choose(model) {
+            self.status = format!("The choice isn't remembered: {e:#}");
+        }
+    }
+
     pub fn update(&mut self, message: Message) {
         match message {
             Message::Mouse(update) => self.mouse(update),
+            Message::Show(model) => {
+                if model == self.model() || self.work().is_some() {
+                    return;
+                }
+                if self.changed().is_empty() {
+                    self.show(model);
+                } else {
+                    self.leaving = Some(model);
+                }
+            }
+            Message::Leave => {
+                if let Some(model) = self.leaving
+                    && self.work().is_none()
+                {
+                    self.show(model);
+                }
+            }
+            Message::Stay => self.leaving = None,
             Message::Page(page) => {
                 if page == Page::Macros && self.page != page {
                     self.macros.aim(self.slot());
@@ -260,7 +310,11 @@ impl Session {
                 });
                 self.send(command);
             }
-            Message::Profile(profile) => self.send(Command::Switch(profile)),
+            Message::Profile(profile) => {
+                if self.read_only().is_none() {
+                    self.send(Command::Switch(profile));
+                }
+            }
             Message::Input(input) => {
                 self.input = input;
                 self.follow();
@@ -313,7 +367,9 @@ impl Session {
     /// Whether the changes are on the mouse, for the pages that have some.
     pub fn save_status(&self) -> String {
         let changed = self.changed();
-        if !self.status.is_empty() {
+        if let Some(why) = self.read_only() {
+            why.into()
+        } else if !self.status.is_empty() {
             self.status.clone()
         } else if changed.is_empty() {
             "Everything is saved on the mouse.".into()
@@ -324,8 +380,18 @@ impl Session {
 
     /// The question to ask before going on, if there is one.
     pub fn dialog(&self) -> Option<Dialog> {
-        self.profile
-            .dialog()
+        let leaving = self.leaving.map(|model| Dialog {
+            title: format!("Show the {}?", model.name()),
+            body: format!(
+                "These changes aren't on the mouse yet and will be lost: {}.",
+                places(&self.changed())
+            ),
+            action: "Discard changes",
+            confirm: Message::Leave,
+            cancel: Message::Stay,
+        });
+        leaving
+            .or_else(|| self.profile.dialog())
             .or_else(|| self.backup.dialog(&self.profile.names))
             .or_else(|| self.macros.dialog(self.state?.profile))
     }
@@ -337,7 +403,12 @@ impl Session {
     }
 
     pub fn slot(&self) -> u8 {
-        self.input + if self.shifted { SHIFTED } else { 0 }
+        self.input
+            + if self.shifted {
+                self.model().inputs()
+            } else {
+                0
+            }
     }
 
     pub fn table(&self) -> Option<&Vec<u8>> {
@@ -365,7 +436,9 @@ impl Session {
         // Read every time: the mouse's own buttons change the DPI stage.
         if matches!(self.page, Page::Sensor | Page::Lights) {
             self.send(Command::Read(Block::Settings, state.profile));
-            self.send(Command::Read(Block::LiftOff, 0));
+            if self.model() == Model::Air {
+                self.send(Command::Read(Block::LiftOff, 0));
+            }
         }
         if self.page == Page::Profile {
             self.send(Command::Read(Block::Settings, state.profile));
@@ -394,6 +467,9 @@ impl Session {
 
     /// Why nothing can be copied now.
     pub fn copy_blocked(&self) -> Option<&'static str> {
+        if let Some(why) = self.read_only() {
+            return Some(why);
+        }
         let Some((from, to)) = self.copy_from_to() else {
             return Some("There is no other profile to copy to.");
         };
@@ -703,18 +779,24 @@ impl Session {
     fn mouse(&mut self, update: Update) {
         match update {
             Update::Started(commands) => {
-                let before = self.commands.as_ref().map_or(Model::Air, Commands::model);
-                if commands.model() != before {
+                let model = commands.model();
+                if model != self.model() {
                     self.gone("another mouse is shown");
-                    self.profile = profile::Page::open(commands.model());
-                    self.macros.show_mouse(commands.model());
+                    self.profile = profile::Page::open(model);
+                    self.macros.stop();
+                    self.macros.show_mouse(model);
+                    self.input = 0;
+                    self.shifted = false;
                 }
                 self.commands = Some(commands);
+                if !self.has_page(self.page) {
+                    self.page = Page::Buttons;
+                }
                 if self.page == Page::Dock {
                     self.send(Command::ReadDock);
                 }
             }
-            Update::Connected(_) => {}
+            Update::Connected(models) => self.connected = models,
             Update::State(state) => {
                 let shown = self.state.map(|s| s.profile);
                 self.state = Some(state);
@@ -811,6 +893,7 @@ impl Session {
     /// Ends and forgets everything about the mouse that was shown.
     fn gone(&mut self, why: &str) {
         self.stop_job(why);
+        self.leaving = None;
         self.backup.question = None;
         self.profile.question = None;
         if self.macro_work.take().is_some() {
@@ -849,6 +932,9 @@ impl Session {
     }
 
     fn edit(&mut self, key: Key, new: Vec<u8>) {
+        if self.read_only().is_some() {
+            return;
+        }
         let Some(data) = self.edited.get_mut(&key) else {
             return;
         };
@@ -1276,6 +1362,64 @@ mod tests {
         assert!(app.state.is_none() && app.changed().is_empty());
         assert!(app.saved.is_empty() && app.history.is_empty());
         assert_eq!((app.work(), app.can_undo()), (None, false));
+    }
+
+    #[test]
+    fn asks_before_it_loses_changes_to_another_mouse() {
+        let mut app = app();
+        let (commands, receiver) = Commands::new(Model::Air);
+        app.mouse(Update::Started(commands));
+        app.tune(M::Set(Change::Rate(0)));
+        app.update(Message::Show(Model::Air));
+        assert!(app.dialog().is_none(), "it is shown already");
+        app.update(Message::Show(Model::Ultra));
+        assert!(app.dialog().unwrap().body.contains("profile 5"));
+        app.update(Message::Stay);
+        assert!(app.dialog().is_none() && app.changed().len() == 1);
+        assert_eq!(receiver.try_iter().count(), 0);
+        app.update(Message::Show(Model::Ultra));
+        app.apply();
+        app.update(Message::Leave);
+        let sent: Vec<_> = receiver.try_iter().map(|(_, c)| c).collect();
+        assert!(
+            matches!(sent[..], [Command::Write { .. }]),
+            "busy: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn only_shows_the_ultra() {
+        let mut app = Session::open();
+        app.page = Page::Macros;
+        let (commands, receiver) = Commands::new(Model::Ultra);
+        app.mouse(Update::Started(commands));
+        assert_eq!((app.page, app.input), (Page::Buttons, 0));
+        app.update(Message::Page(Page::Sensor));
+        app.mouse(Update::State(State {
+            profile: 2,
+            enabled: 5,
+            battery: None,
+        }));
+        let read = |block| (Model::Ultra, Command::Read(block, 2));
+        let sent: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(sent, [read(Block::Buttons), read(Block::Settings)]);
+
+        let hex = crate::settings::tests::ULTRA.to_owned();
+        let crate::backup::Hex(data) = hex.try_into().unwrap();
+        app.mouse(Update::Data(Block::Settings, 2, data));
+        let mut table = vec![0; crate::ultra::BUTTONS_LEN];
+        table[3 + 4 * 9 + 2..][..2].copy_from_slice(&[1, 1]);
+        app.mouse(Update::Data(Block::Buttons, 2, table.clone()));
+        assert_eq!(dpi(&app, 4), 3200);
+        app.update(Message::Layer(true));
+        assert_eq!(record(&table, app.slot()), [0, 0, 1, 1], "its own layer");
+
+        app.tune(M::Set(Change::Rate(0)));
+        app.update(Message::Assign(actions::OFF));
+        app.update(Message::Profile(1));
+        assert!(app.changed().is_empty() && !app.can_apply());
+        assert!(app.copy_blocked().is_some());
+        assert_eq!(receiver.try_iter().count(), 0, "nothing is written");
     }
 
     #[test]

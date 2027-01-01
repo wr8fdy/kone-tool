@@ -83,7 +83,7 @@ Backups contain your macros, which are keystrokes. Don't publish them.
 `cosmic/applet/` is a COSMIC panel applet. It shows the active profile in the
 colour of its lights, and the battery level. Its menu switches profiles.
 With both a Kone XP Air and a Kone Pure Ultra connected, the menu also chooses
-which one it shows.
+which one it shows. The window has a list for that in its title bar.
 `cosmic/settings/` is a window that shows what every button does and changes it,
 builds and writes macros, sets the sensor and the lights, copies profiles, and
 backs up the whole mouse. It also sets the lights of the charging dock. Building them needs `libxkbcommon-devel` (Fedora's
@@ -194,8 +194,8 @@ see `lib/src/dock.rs`. Other reports, such as the factory reset, are never sent.
 The Kone Pure Ultra (`1e7d:2dd2`) speaks the protocol of the Kain 120, described in
 https://github.com/crt0512/rockcat-swarm. Seen on a real one with firmware 1.06:
 settings have 63 bytes, and the button table has 77, for nine inputs on two layers.
-It can only be read so far: `ultra-backup` saves it, and the applet shows it. The
-settings window ignores it.
+It can only be read so far: `ultra-backup` saves it, and the applet and the
+settings window show it.
 
 Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
 

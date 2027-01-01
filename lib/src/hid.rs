@@ -55,6 +55,15 @@ impl Model {
         }
     }
 
+    /// Everything that can be pressed or turned. The button table holds them
+    /// twice, the second time for while Easy-Shift is held.
+    pub fn inputs(self) -> u8 {
+        match self {
+            Self::Air => 15,
+            Self::Ultra => 9,
+        }
+    }
+
     fn of(id: (u16, u16)) -> Option<Self> {
         if WIRED_IDS.contains(&id) || RECEIVER_IDS.contains(&id) {
             Some(Self::Air)

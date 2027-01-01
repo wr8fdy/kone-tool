@@ -1,6 +1,6 @@
 //! Changes to the sensor and the lights.
 
-use crate::settings::{DPI_MAX, DPI_MIN, LIGHTS, Settings};
+use crate::settings::{DPI_MIN, Settings};
 
 /// One change to the settings of a profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +33,9 @@ impl Change {
             Self::IdleEffect(effect) => s.set_idle_effect(effect),
             Self::IdleMinutes(minutes) => s.set_idle_minutes(minutes),
             Self::Light(Some(light), rgb) => s.set_light(light, rgb),
-            Self::Light(None, rgb) => LIGHTS.iter().for_each(|&(i, _)| s.set_light(i, rgb)),
+            Self::Light(None, rgb) => {
+                s.lights().iter().for_each(|&(i, _)| s.set_light(i, rgb));
+            }
         }
     }
 }
@@ -50,25 +52,29 @@ pub enum Message {
 
 /// Where a DPI value is on its slider, 0 to 1. Every doubling takes the same
 /// distance, because most people use the low end of the range.
-pub fn position(dpi: u16) -> f32 {
-    (f32::from(dpi) / f32::from(DPI_MIN)).ln() / (f32::from(DPI_MAX) / f32::from(DPI_MIN)).ln()
+pub fn position(dpi: u16, max: u16) -> f32 {
+    (f32::from(dpi) / f32::from(DPI_MIN)).ln() / (f32::from(max) / f32::from(DPI_MIN)).ln()
 }
 
-pub fn dpi_at(position: f32) -> u16 {
-    let range = f32::from(DPI_MAX) / f32::from(DPI_MIN);
+pub fn dpi_at(position: f32, max: u16) -> u16 {
+    let range = f32::from(max) / f32::from(DPI_MIN);
     (f32::from(DPI_MIN) * range.powf(position)).round() as u16
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::DPI_STEP;
+    use crate::settings::{DPI_MAX, DPI_STEP};
 
     #[test]
     fn slider_reaches_every_dpi_it_shows() {
-        assert_eq!((dpi_at(0.0), dpi_at(1.0)), (DPI_MIN, DPI_MAX));
+        let ends = (dpi_at(0.0, DPI_MAX), dpi_at(1.0, DPI_MAX));
+        assert_eq!(ends, (DPI_MIN, DPI_MAX));
         for dpi in (DPI_MIN..=DPI_MAX).step_by(DPI_STEP.into()) {
-            assert!(dpi_at(position(dpi)).abs_diff(dpi) <= 2, "{dpi}");
+            assert!(
+                dpi_at(position(dpi, DPI_MAX), DPI_MAX).abs_diff(dpi) <= 2,
+                "{dpi}"
+            );
         }
     }
 }

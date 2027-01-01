@@ -8,7 +8,6 @@ use crate::link::{self, Block, Command, Commands, State, Update};
 use crate::names::Names;
 use crate::notice::{self, Notice};
 use crate::settings::Settings;
-use crate::ultra;
 
 /// Something happened that the panel has to know.
 #[derive(Debug, Clone)]
@@ -153,10 +152,7 @@ impl Panel {
             },
             Update::Data(Block::Settings, profile, data) => {
                 self.reading = None;
-                let colour = match self.model() {
-                    Model::Air => Settings::new(data).ok().and_then(|s| s.main_colour()),
-                    Model::Ultra => ultra::main_colour(&data),
-                };
+                let colour = Settings::new(data).ok().and_then(|s| s.main_colour());
                 self.colours.insert(profile, colour);
                 self.read_next();
             }

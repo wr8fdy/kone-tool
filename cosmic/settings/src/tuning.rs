@@ -7,12 +7,12 @@ use cosmic::widget::{self, text};
 use cosmic::{Apply, Element, Task, theme};
 
 use kone::settings::{
-    DPI_MAX, DPI_MIN, DPI_STEP, EFFECTS, IDLE_EFFECTS, LIGHTS, MAX_IDLE_MINUTES, MAX_SPEED, RATES,
-    STAGES, STAY_ON, Settings,
+    DPI_MIN, DPI_STEP, IDLE_EFFECTS, MAX_IDLE_MINUTES, MAX_SPEED, RATES, STAGES, STAY_ON, Settings,
 };
 
 use crate::choice;
 use kone::app::tuning::{Change, Message as Tune, dpi_at, position};
+use kone::hid::Model;
 
 const LABEL: f32 = 130.0;
 /// Width of the colours.
@@ -47,7 +47,7 @@ impl Picker {
 
     /// Shows the colour that the settings hold now.
     pub fn follow(&mut self, s: &Settings) {
-        self.show(s.light(self.light.unwrap_or(LIGHTS[0].0)));
+        self.show(s.light(self.light.unwrap_or(s.lights()[0].0)));
     }
 
     pub fn show(&mut self, colour: [u8; 3]) {
@@ -107,6 +107,7 @@ fn parse_hex(s: &str) -> Option<[u8; 3]> {
 /// `lift_off` is missing until it has been read.
 pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
     let mut stages = widget::column::with_capacity(STAGES).spacing(8);
+    let max = s.dpi_max();
     let on_count = (0..STAGES).filter(|&i| s.enabled(i)).count();
     for i in 0..STAGES {
         let (dpi, on) = (s.dpi(i), s.enabled(i));
@@ -124,8 +125,8 @@ pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
                     Do(Tune::Set(Change::Stage(i))),
                 )
                 .into(),
-                widget::slider(0.0_f32..=1.0, position(dpi), move |p| {
-                    Do(Tune::Slide(Change::Dpi(i, dpi_at(p))))
+                widget::slider(0.0_f32..=1.0, position(dpi, max), move |p| {
+                    Do(Tune::Slide(Change::Dpi(i, dpi_at(p, max))))
                 })
                 .step(0.002_f32)
                 .on_release(Do(Tune::Released))
@@ -135,7 +136,7 @@ pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
                     .width(Length::Fixed(80.0))
                     .align_x(Alignment::Center)
                     .into(),
-                step("+", (dpi + DPI_STEP).min(DPI_MAX)).into(),
+                step("+", (dpi + DPI_STEP).min(max)).into(),
                 widget::toggler(on).on_toggle_maybe(toggle).into(),
             ])
             .spacing(12)
@@ -155,7 +156,8 @@ pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
             text::body("Now calibrated to your surface. Choosing a height replaces that.").into(),
         );
     }
-    page(vec![
+    let air = s.model() == Model::Air;
+    let mut parts = vec![
         text::title3("Sensor").into(),
         section(
             "DPI stages",
@@ -164,23 +166,31 @@ pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
         ),
         section(
             "Polling rate",
-            "How often the mouse reports its position. A higher rate uses more battery.",
+            if air {
+                "How often the mouse reports its position. A higher rate uses more battery."
+            } else {
+                "How often the mouse reports its position."
+            },
             widget::row::with_children(rates.collect::<Vec<_>>()).spacing(6),
         ),
-        section(
+    ];
+    // It isn't known yet whether and where the Ultra has these.
+    if air {
+        parts.push(section(
             "Angle snapping",
             "Straightens your movements. Usually off for games.",
             widget::toggler(s.angle_snapping())
                 .on_toggle(|on| Do(Tune::Set(Change::AngleSnapping(on)))),
-        ),
-        section(
+        ));
+        parts.push(section(
             "Lift-off distance",
             "How far you can lift the mouse before it stops tracking. The same for all profiles.",
             widget::row::with_children(heights)
                 .spacing(6)
                 .align_y(Alignment::Center),
-        ),
-    ])
+        ));
+    }
+    page(parts)
 }
 
 pub fn lights<'a>(s: &Settings, picker: &'a Picker) -> Element<'a, Message> {
@@ -192,12 +202,17 @@ fn light_effects<'a>(s: &Settings) -> Vec<Element<'a, Message>> {
     let slide = |change: fn(u8) -> Change| move |v| Do(Tune::Slide(change(v)));
     let effect = s.effect();
     let brightness = u32::from(s.brightness());
-    vec![
+    let air = s.model() == Model::Air;
+    let mut parts = vec![
         text::title3("Lights").into(),
         section(
             "Effect",
-            "AIMO, Colour wave and Battery level choose colours by themselves.",
-            effects(&EFFECTS, effect, |e| Do(Tune::Set(Change::Effect(e)))),
+            if air {
+                "AIMO, Colour wave and Battery level choose colours by themselves."
+            } else {
+                "AIMO and Colour wave choose colours by themselves."
+            },
+            effects(s.effects(), effect, |e| Do(Tune::Set(Change::Effect(e)))),
         ),
         slider(
             "Brightness",
@@ -215,26 +230,28 @@ fn light_effects<'a>(s: &Settings) -> Vec<Element<'a, Message>> {
             Do(Tune::Released),
             format!("{} of {MAX_SPEED}", s.speed()),
         ),
-        section(
-            "When the mouse isn't used",
-            "Turning the lights off saves battery.",
-            effects(&IDLE_EFFECTS, s.idle_effect(), |e| {
-                Do(Tune::Set(Change::IdleEffect(e)))
-            }),
-        ),
-    ]
-    .into_iter()
-    .chain((s.idle_effect() != STAY_ON).then(|| {
-        slider(
+    ];
+    if !air {
+        return parts;
+    }
+    parts.push(section(
+        "When the mouse isn't used",
+        "Turning the lights off saves battery.",
+        effects(&IDLE_EFFECTS, s.idle_effect(), |e| {
+            Do(Tune::Set(Change::IdleEffect(e)))
+        }),
+    ));
+    if s.idle_effect() != STAY_ON {
+        parts.push(slider(
             "After",
             s.idle_minutes(),
             1..=MAX_IDLE_MINUTES,
             slide(Change::IdleMinutes),
             Do(Tune::Released),
             format!("{} min", s.idle_minutes()),
-        )
-    }))
-    .collect()
+        ));
+    }
+    parts
 }
 
 fn light_colours<'a>(s: &Settings, picker: &'a Picker) -> Vec<Element<'a, Message>> {
@@ -248,7 +265,7 @@ fn light_colours<'a>(s: &Settings, picker: &'a Picker) -> Vec<Element<'a, Messag
     );
     // The wheel has a row of its own, so that the others are where they are
     // on the mouse.
-    let (wheel, body) = LIGHTS.split_at(1);
+    let (wheel, body) = s.lights().split_at(1);
     for pair in std::iter::once(wheel).chain(body.chunks(2)) {
         let pair = pair.iter().map(|&(i, name)| {
             light_button(
@@ -262,7 +279,11 @@ fn light_colours<'a>(s: &Settings, picker: &'a Picker) -> Vec<Element<'a, Messag
     }
     vec![
         text::title4("Colours").into(),
-        text::caption("Neighbouring lights blend where they meet.").into(),
+        text::caption(match s.model() {
+            Model::Air => "Neighbouring lights blend where they meet.",
+            Model::Ultra => "It isn't known yet which light is where.",
+        })
+        .into(),
         swatches.into(),
         picker.view(Message::Picker),
     ]
