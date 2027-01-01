@@ -1,31 +1,57 @@
 # kone-tool
 
-Sets up a ROCCAT Kone XP Air on Linux: buttons, macros, sensor, lights, profiles,
-backups, and the lights of its charging dock. There is a settings window and a panel applet for the COSMIC
-desktop, a command-line tool, and a library for other interfaces.
-Not affiliated with ROCCAT or Turtle Beach. No warranty; use at your own risk.
+Sets up the ROCCAT Kone XP Air and Kone Pure Ultra mice on Linux: buttons,
+macros, sensor, lights, profiles and backups. There is a settings window and a
+panel applet for the COSMIC desktop, a command-line tool, and a library for other
+interfaces. Not affiliated with ROCCAT or Turtle Beach. No warranty; use at your
+own risk.
 
-![The buttons page of the settings window](docs/images/buttons.png)
+![The buttons page, with the list of mice in the title bar](docs/images/buttons.png)
+
+With several mice connected, a list in the title bar chooses which one to set up:
+
+![The same page for a Kone Pure Ultra](docs/images/buttons-ultra.png)
 
 | Macros | Lights | Sensor | Dock |
 | --- | --- | --- | --- |
 | ![Macros page](docs/images/macros.png) | ![Lights page](docs/images/lights.png) | ![Sensor page](docs/images/sensor.png) | ![Dock page](docs/images/dock.png) |
 
-Only the applet, the settings window and `profile`, `auto`, `write-macro`,
-`bind`, `restore-buttons` and `restore-settings` change anything saved in the
-mouse. `write-macro` replaces the macro in its slot, which can't be read
-first, so rescue it with `watch` before. To verify it, start the macro and run
-`write-macro` again with `--check`. The button commands save the old button table
-to a file first, read the new one back, and restore the old one if it differs.
-Everything else only reads.
+## Mice
 
-The tool stops if the mouse doesn't answer plain reads as expected. Writing sets
-a temporary "software is running" flag, cleared on exit. If you interrupt a
-write, replug the mouse and run `restore-buttons` or `restore-settings`.
+| | Kone XP Air | Kone Pure Ultra |
+| --- | --- | --- |
+| Connection | Cable or wireless receiver | Cable |
+| Buttons, profiles, copying, backups | Yes | Yes |
+| Macros: start and stop, while held, once | Yes | Yes |
+| Macros read from the mouse | Only the one started last | All |
+| Media keys on buttons | Yes | Volume only |
+| DPI, polling rate, lights | Yes | Yes |
+| Angle snapping, lift-off distance, idle lights | Yes | No |
+| Battery level, charging dock | Yes | Has none |
+| Command line | Everything | `find`, `backup` and `show` |
+
+The Turtle Beach branded Kone XP Air should work too, but hasn't been tried.
+
+## Safety
+
+Nothing is written to a mouse unless you ask for it. Before each change, the old
+settings or buttons are saved to a file. The new ones are read back, and the old
+ones restored if they differ.
+
+On the command line, only `profile`, `auto`, `write-macro`, `bind`,
+`restore-buttons` and `restore-settings` change anything saved in the mouse, and
+`restore-dock` in the dock. `write-macro` replaces the macro in its slot, which
+the Kone XP Air can't show first, so rescue it with `watch` before. To verify it,
+start the macro and run `write-macro` again with `--check`.
+
+The tool stops if the mouse doesn't answer plain reads as expected. Writing to the
+Kone XP Air sets a temporary "software is running" flag, cleared on exit. If you
+interrupt a write, replug the mouse and run `restore-buttons` or
+`restore-settings`.
 
 ## Setup
 
-Connect the mouse with its cable or its wireless receiver. If both are plugged
+Connect the mouse. If a Kone XP Air has both its cable and its receiver plugged
 in, the cable is used. The receiver must already be paired with the mouse. If the
 mouse is asleep, move it first.
 
@@ -44,6 +70,8 @@ Ultra.
     cargo run -- backup --mouse ultra  # if several are connected
     cargo run -- show mine.json --events
     cargo run -- watch             # save macros as buttons are pressed
+
+Apart from `find`, `backup` and `show`, these commands are for the Kone XP Air.
 
 ## Macro files
 
@@ -82,12 +110,15 @@ Backups contain your macros, which are keystrokes. Don't publish them.
 
 `cosmic/applet/` is a COSMIC panel applet. It shows the active profile in the
 colour of its lights, and the battery level. Its menu switches profiles.
-With both a Kone XP Air and a Kone Pure Ultra connected, the menu also chooses
-which one it shows. The window has a list for that in its title bar.
+With several mice connected, the menu also chooses which one it shows. The applet
+and the window remember that choice.
+
 `cosmic/settings/` is a window that shows what every button does and changes it,
 builds and writes macros, sets the sensor and the lights, copies profiles, and
-backs up the whole mouse. It also sets the lights of the charging dock. Building them needs `libxkbcommon-devel` (Fedora's
-name) and downloads several hundred packages:
+backs up the whole mouse. It also sets the lights of the charging dock.
+
+Building them needs `libxkbcommon-devel` (Fedora's name) and downloads several
+hundred packages:
 
     cargo install --locked --path cosmic/applet
     cargo install --locked --path cosmic/settings
@@ -99,17 +130,19 @@ The mouse announces its own profile button. A switch made by another program
 shows up within a minute, or when the applet is opened.
 
 Profiles can have names, which are kept in
-`~/.local/share/kone-tool/profile-names.json`. A profile can be copied to another
-one: its buttons with their macros, sensor and lights. Macros that aren't saved
-on this PC can't be copied, so their buttons stay as they were.
+`~/.local/share/kone-tool/profile-names.json`, and for the Kone Pure Ultra in
+`profile-names-ultra.json`. A profile can be copied to another one: its buttons
+with their macros, sensor and lights. Macros of a Kone XP Air that aren't saved on
+this PC can't be copied, so their buttons stay as they were.
 
 The backup page saves everything the mouse holds to
 `~/.local/share/kone-tool/mouse-backups/` and puts it back: all profiles with
 their buttons, sensor and lights, the lift-off distance, the names, and the
-macros. It writes only what differs, and backs up the current state first. The
-mouse returns only the macro that was started last, so the macros come from this
+macros. It writes only what differs, and backs up the current state first. A Kone
+XP Air returns only the macro that was started last, so its macros come from this
 PC. Buttons whose macro isn't known here are listed, and it isn't saved. These
-backups also work with `show`, `restore-buttons` and `restore-settings`.
+backups also work with `show`, and those of a Kone XP Air with `restore-buttons`
+and `restore-settings`.
 
 The button, sensor and lights pages change nothing until you press "Apply to
 mouse". The window first saves the old values to
@@ -124,12 +157,15 @@ writes a `dock-lights-*.bin` file saved before a change.
 
 The macros page keeps three places apart:
 
-- **On the mouse**: the buttons that run a macro. The mouse can't list its macros,
-  so the window remembers what it has written or saved, and shows "Name unknown"
-  for others. To save one, start it with its button and press "Save from mouse".
-  If another program replaces a macro, do that again.
+- **On the mouse**: the buttons that run a macro. A Kone Pure Ultra tells which
+  ones it holds. A Kone XP Air can't, so the window remembers what it has written
+  or saved, and shows "Name unknown" for others. To save one, start it with its
+  button and press "Save from mouse". If another program replaces a macro, do that
+  again.
 - **On this PC**: macros in `~/.local/share/kone-tool/macros/`, which can be
-  edited and written to any button. The files are the same as for `write-macro`.
+  edited and written to any button, on either mouse. "Runs" chooses whether a
+  press starts and stops the macro, whether it loops while the button is held, or
+  runs once. The files are the same as for `write-macro`.
   Records read from a mouse (`.bin`) become such files when they are edited.
 - **Backups**: a copy in `~/.local/share/kone-tool/macro-backups/`, made before
   a macro is changed, deleted, or replaced on the mouse. A macro on the mouse that
@@ -142,7 +178,8 @@ A macro can be recorded, edited step by step, or written as text:
     release LShift
     wait 1.5 s
 
-`tap Q 50` presses Q for 50 ms. Other forms are `1 every 100 ms`, one line per key, and `random 100 to 150 ms: 1 2`.
+`tap Q 50` presses Q for 50 ms. Other forms are `1 every 100 ms`, one line per
+key, and `random 100 to 150 ms: 1 2`.
 
 Later ideas are in [docs/IDEAS.md](docs/IDEAS.md).
 
@@ -202,8 +239,8 @@ see `protocol/src/dock.rs`. Other reports, such as the factory reset, are never 
 The Kone Pure Ultra (`1e7d:2dd2`) speaks the protocol of the Kain 120, described in
 https://github.com/crt0512/rockcat-swarm. Seen on a real one with firmware 1.06:
 settings have 63 bytes, and the button table has 77, for nine inputs on two layers.
-The applet and the settings window support it. It tells
-which macros it holds, and loops them too, although this is stored differently:
+It tells which macros it holds. Their format is the same as on the Kone XP Air,
+but not how they loop:
 
 - The button's mode `0x0701` starts and stops a macro, and `0x0702` runs it
   while the button is held: the other way round than on the Air. Both loop any

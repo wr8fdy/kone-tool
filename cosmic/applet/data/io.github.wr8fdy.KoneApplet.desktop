@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Mouse Profile
-Comment=Shows and switches the profile of a ROCCAT Kone XP Air
+Comment=Shows and switches the profile of a ROCCAT Kone mouse
 Type=Application
 Exec=kone-applet
 Terminal=false

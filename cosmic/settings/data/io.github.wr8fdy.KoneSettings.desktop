@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Kone Mouse Settings
-Comment=Configure a ROCCAT Kone XP Air
+Comment=Configure a ROCCAT Kone mouse
 Type=Application
 Exec=kone-settings
 Terminal=false
