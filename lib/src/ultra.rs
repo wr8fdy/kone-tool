@@ -1,8 +1,9 @@
-//! The Kone Pure Ultra, which has a protocol of its own. Only reading works yet.
+//! The Kone Pure Ultra, which has a protocol of its own.
 //!
 //! Every kind of data is a feature report. Settings and buttons exist once per
 //! profile, and report 4 selects which one is read next. Selecting changes
-//! nothing that is stored, and it is the only thing this module can send.
+//! nothing that is stored. Besides that, this module can only send a whole
+//! record of settings or buttons, which names its profile.
 //! Protocol notes: docs/protocol/kain.md in github.com/crt0512/rockcat-swarm,
 //! about the Kain 120, and the Pure Ultra driver in
 //! github.com/eruption-project/eruption.
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::actions::has_left_click;
 use crate::dock::Transport;
 use crate::protocol::{PROFILES, checksum_ok};
 
@@ -23,6 +25,7 @@ const BUSY: u8 = 3;
 const REJECTED: u8 = 2;
 const DELAY: Duration = Duration::from_millis(50);
 const POLLS: usize = 30;
+const ATTEMPTS: usize = 3;
 
 /// Values that are read without selecting anything first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,12 +79,53 @@ pub fn block(mouse: &mut impl Transport, what: Block, profile: u8) -> Result<Vec
     mouse.set(&[CONTROL, profile, code, 0])?;
     wait_ready(mouse).context("selecting what to read")?;
     let data = mouse.get(report, len)?;
+    check(&data, what, profile)?;
+    Ok(data)
+}
+
+fn check(data: &[u8], what: Block, profile: u8) -> Result<()> {
+    let (_, report, len) = what.report();
     ensure!(
         data.len() == len && data[..3] == [report, len as u8, profile],
-        "unexpected answer to report {report}: {data:02x?}"
+        "not the {what:?} of profile {}: {data:02x?}",
+        profile + 1
     );
-    ensure!(checksum_ok(&data), "wrong checksum: {data:02x?}");
-    Ok(data)
+    ensure!(checksum_ok(data), "wrong checksum: {data:02x?}");
+    Ok(())
+}
+
+/// Writes a whole record and reads it back. If anything goes wrong, the previous
+/// one is written again.
+pub fn write(mouse: &mut impl Transport, what: Block, profile: u8, new: &[u8]) -> Result<()> {
+    check(new, what, profile)?;
+    ensure!(
+        what != Block::Buttons || has_left_click(new),
+        "profile {} would have no left click",
+        profile + 1
+    );
+    let before = block(mouse, what, profile)?;
+    if before == new {
+        return Ok(());
+    }
+    let Err(error) = try_write(mouse, what, profile, new) else {
+        return Ok(());
+    };
+    for _ in 0..ATTEMPTS {
+        if try_write(mouse, what, profile, &before).is_ok() {
+            return Err(error.context("write failed; the previous data was restored"));
+        }
+    }
+    Err(error.context("write failed AND the previous data could not be restored"))
+}
+
+fn try_write(mouse: &mut impl Transport, what: Block, profile: u8, data: &[u8]) -> Result<()> {
+    mouse.set(data)?;
+    wait_ready(mouse).context("writing")?;
+    ensure!(
+        block(mouse, what, profile)? == data,
+        "the mouse returned different data than was written"
+    );
+    Ok(())
 }
 
 /// The active profile, counted from 0, and the number of profiles.
@@ -111,7 +155,7 @@ fn wait_ready(mouse: &mut impl Transport) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::set_checksum;
+    use crate::protocol::{set_checksum, with_button};
 
     #[derive(Default)]
     struct Fake {
@@ -193,5 +237,70 @@ mod tests {
         let mut mouse = Fake::default();
         assert!(block(&mut mouse, Block::Buttons, PROFILES).is_err());
         assert!(mouse.sent.is_empty());
+    }
+
+    /// Holds the buttons of profile 5, and spoils the next `bad` writes.
+    struct Holding {
+        held: Vec<u8>,
+        bad: usize,
+        writes: usize,
+    }
+
+    impl Transport for Holding {
+        fn get(&mut self, report: u8, _: usize) -> Result<Vec<u8>> {
+            Ok(match report {
+                CONTROL => vec![CONTROL, 1, 0, 0],
+                _ => self.held.clone(),
+            })
+        }
+
+        fn set(&mut self, data: &[u8]) -> Result<()> {
+            if data[0] != CONTROL {
+                self.writes += 1;
+                self.held = data.to_vec();
+                if self.bad > 0 {
+                    self.bad -= 1;
+                    self.held[20] ^= 1;
+                    set_checksum(&mut self.held);
+                }
+            }
+            Ok(())
+        }
+
+        fn wait(&mut self, _: Duration) {}
+    }
+
+    #[test]
+    fn writes_checks_and_restores() {
+        let table = |slot, record| {
+            let mut t = vec![0; BUTTONS_LEN];
+            t[..3].copy_from_slice(&[7, BUTTONS_LEN as u8, 4]);
+            with_button(&with_button(&t, 0, [0, 0, 1, 1]), slot, record)
+        };
+        let old = table(1, [0, 0, 2, 1]);
+        let new = with_button(&old, 17, [0, 0x49, 0, 6]);
+        for (bad, ok, held, writes) in
+            [(0, true, &new, 1), (1, false, &old, 2), (2, false, &old, 3)]
+        {
+            let mut mouse = Holding {
+                held: old.clone(),
+                bad,
+                writes: 0,
+            };
+            assert_eq!(write(&mut mouse, Block::Buttons, 4, &new).is_ok(), ok);
+            assert_eq!((&mouse.held, mouse.writes), (held, writes));
+        }
+        let mut mouse = Holding {
+            held: old.clone(),
+            bad: 0,
+            writes: 0,
+        };
+        write(&mut mouse, Block::Buttons, 4, &old).unwrap();
+        // Another profile, damaged, and without a left click.
+        assert!(write(&mut mouse, Block::Buttons, 3, &new).is_err());
+        assert!(write(&mut mouse, Block::Buttons, 4, &new[1..]).is_err());
+        let no_click = with_button(&old, 0, [0; 4]);
+        assert!(write(&mut mouse, Block::Buttons, 4, &no_click).is_err());
+        assert_eq!(mouse.writes, 0);
     }
 }

@@ -181,7 +181,9 @@ pub fn describe(r: Record) -> String {
 
 /// Without it the profile would be hard to use, or to repair.
 pub fn has_left_click(buttons: &[u8]) -> bool {
-    (0..15).any(|slot| record(buttons, slot)[2..] == LEFT_CLICK.to_le_bytes())
+    // A header of 3 bytes, two layers of 4-byte records, and a checksum.
+    let inputs = (buttons.len().saturating_sub(5) / 8) as u8;
+    (0..inputs).any(|slot| record(buttons, slot)[2..] == LEFT_CLICK.to_le_bytes())
 }
 
 #[cfg(test)]
@@ -236,5 +238,9 @@ mod tests {
         assert!(!has_left_click(&table));
         table[3 + 4 * 6 + 2..][..2].copy_from_slice(&[1, 1]);
         assert!(has_left_click(&table));
+        // The Ultra's other layer starts at 9.
+        let mut table = vec![0; crate::ultra::BUTTONS_LEN];
+        table[3 + 4 * 9 + 2..][..2].copy_from_slice(&[1, 1]);
+        assert!(!has_left_click(&table));
     }
 }

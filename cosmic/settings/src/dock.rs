@@ -22,9 +22,20 @@ use Message::Do;
 
 pub fn view<'a>(dock: &'a Page, picker: &'a Picker) -> Element<'a, Message> {
     let Some(lights) = dock.lights() else {
-        return widget::container(text::body(dock.status()))
-            .center(Length::Fill)
-            .into();
+        let mut parts = widget::column::with_capacity(4)
+            .spacing(12)
+            .align_x(Alignment::Center);
+        if dock.absent {
+            let image = widget::icon::from_name("preferences-power-and-battery-symbolic");
+            parts = parts
+                .push(image.size(48))
+                .push(text::title4("The charging dock isn't connected"));
+        }
+        parts = parts.push(text::body(dock.status()));
+        if dock.can_look() {
+            parts = parts.push(widget::button::standard("Look again").on_press(Do(Dock::Look)));
+        }
+        return widget::container(parts).center(Length::Fill).into();
     };
     let left_and_right = panes(move || (light_effects(lights), light_colours(lights, picker)));
     let work = dock.writing.then_some(Work {

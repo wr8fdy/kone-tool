@@ -4,7 +4,7 @@
 use crate::dock::{LIGHTS, Lights};
 use crate::link::Command;
 
-pub const NO_DOCK: &str = "No charging dock found. Connect it, then open this page again.";
+pub const NO_DOCK: &str = "Plug the dock's USB cable into this PC to set its lights here.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -35,6 +35,8 @@ pub enum Message {
     Released,
     Undo,
     Apply,
+    /// Look for the dock again.
+    Look,
 }
 
 #[derive(Default)]
@@ -45,6 +47,8 @@ pub struct Page {
     history: Vec<Lights>,
     sliding: bool,
     pub writing: bool,
+    /// No dock is connected.
+    pub absent: bool,
     status: String,
 }
 
@@ -62,11 +66,16 @@ impl Page {
         !self.writing && self.saved != self.edited
     }
 
+    /// Whether looking for the dock has ended without its lights.
+    pub fn can_look(&self) -> bool {
+        self.edited.is_none() && !self.status.is_empty()
+    }
+
     pub fn status(&self) -> &str {
         if !self.status.is_empty() {
             &self.status
         } else if self.edited.is_none() {
-            "Reading the dock..."
+            "Looking for the dock..."
         } else if self.saved == self.edited {
             "Everything is saved on the dock."
         } else {
@@ -92,7 +101,12 @@ impl Page {
                 self.status.clear();
                 return Some(Command::WriteDock { old, new });
             }
-            Message::Undo | Message::Apply => {}
+            Message::Look if self.can_look() => {
+                self.absent = false;
+                self.status.clear();
+                return Some(Command::ReadDock);
+            }
+            Message::Undo | Message::Apply | Message::Look => {}
         }
         None
     }
@@ -122,6 +136,7 @@ impl Page {
             self.history.clear();
             self.sliding = false;
         }
+        self.absent = false;
         if !self.writing {
             self.status.clear();
         }
@@ -144,6 +159,7 @@ impl Page {
 
     pub fn missing(&mut self) {
         *self = Self {
+            absent: true,
             status: NO_DOCK.into(),
             ..Self::default()
         };
@@ -188,6 +204,11 @@ mod tests {
         assert!(!page.can_apply() && !page.can_undo() && !page.writing);
         page.missing();
         assert_eq!((page.lights(), page.status()), (None, NO_DOCK));
+        assert!(page.absent);
+        assert_eq!(page.update(Message::Look), Some(Command::ReadDock));
+        assert_eq!(page.update(Message::Look), None, "already looking");
+        page.read(Lights::new(factory()).unwrap());
+        assert!(!page.absent && page.lights().is_some());
     }
 
     #[test]

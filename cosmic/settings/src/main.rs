@@ -676,7 +676,7 @@ mod tests {
         let mut app = app();
         send(&mut app, Message::PickLight(Some(5)));
         assert_eq!(app.nav.iter().count(), PAGES.len());
-        for (model, pages) in [(Model::Ultra, 5), (Model::Air, PAGES.len())] {
+        for (model, pages) in [(Model::Ultra, 4), (Model::Air, PAGES.len())] {
             let commands = link::Commands::new(model).0;
             send(&mut app, Do(M::Mouse(Update::Started(commands))));
             send(&mut app, Do(M::Mouse(Update::Connected(Model::ALL.into()))));

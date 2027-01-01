@@ -233,7 +233,7 @@ impl Session {
 
     /// Whether this mouse has anything to show there.
     pub fn has_page(&self, page: Page) -> bool {
-        self.model() == Model::Air || !matches!(page, Page::Macros | Page::Backup)
+        self.model() == Model::Air || !matches!(page, Page::Macros | Page::Dock | Page::Backup)
     }
 
     fn show(&mut self, model: Model) {
