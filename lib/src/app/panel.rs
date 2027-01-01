@@ -48,8 +48,8 @@ impl Panel {
         match event {
             Event::Mouse(update) => self.update(update),
             Event::Changed(Notice::Names) => self.read_names(),
-            Event::Changed(Notice::Settings(profile)) => {
-                if self.model() == Model::Air {
+            Event::Changed(Notice::Settings(model, profile)) => {
+                if self.model() == model {
                     self.read_lights(profile);
                 }
             }
@@ -69,11 +69,6 @@ impl Panel {
         if let Err(e) = notice::choose(model) {
             self.error = Some(format!("The choice isn't remembered: {e:#}"));
         }
-    }
-
-    /// Whether `Command::Switch` works. The Ultra can only be read so far.
-    pub fn can_switch(&self) -> bool {
-        self.model() == Model::Air
     }
 
     /// `None` if it isn't known yet, or if the lights have no colour of their own.
@@ -243,7 +238,7 @@ mod tests {
             panel.update(Update::Data(Block::Settings, profile, Vec::new()));
         }
         assert_eq!(receiver.try_iter().count(), 0);
-        assert!(panel.colours.len() == 3 && panel.can_switch());
+        assert_eq!(panel.colours.len(), 3);
         // Two quick switches: the last one is read after the first.
         panel.update(Update::Profile(1));
         panel.update(Update::Profile(2));
@@ -265,10 +260,17 @@ mod tests {
         let (commands, receiver) = Commands::new(Model::Ultra);
         panel.update(Update::Started(commands));
         assert!(panel.state.is_none() && panel.colours.is_empty());
-        assert!(!panel.can_switch());
         panel.update(state(0));
         let asked: Vec<_> = receiver.try_iter().collect();
         let expected = Command::Read(Block::Settings, 0);
         assert_eq!(asked, [(Model::Ultra, expected)]);
+        panel.update(Update::Data(Block::Settings, 0, Vec::new()));
+        let _ = receiver.try_iter().count();
+        panel.stale.clear();
+        panel.reading = None;
+        panel.handle(Event::Changed(Notice::Settings(Model::Air, 0)));
+        assert_eq!(receiver.try_iter().count(), 0, "not this mouse");
+        panel.handle(Event::Changed(Notice::Settings(Model::Ultra, 0)));
+        assert_eq!(receiver.try_iter().count(), 1);
     }
 }

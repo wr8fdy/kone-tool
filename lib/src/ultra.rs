@@ -2,8 +2,8 @@
 //!
 //! Every kind of data is a feature report. Settings and buttons exist once per
 //! profile, and report 4 selects which one is read next. Selecting changes
-//! nothing that is stored. Besides that, this module can only send a whole
-//! record of settings or buttons, which names its profile.
+//! nothing that is stored. Besides that, this module can only switch the profile
+//! and send a whole record of settings or buttons, which names its profile.
 //! Protocol notes: docs/protocol/kain.md in github.com/crt0512/rockcat-swarm,
 //! about the Kain 120, and the Pure Ultra driver in
 //! github.com/eruption-project/eruption.
@@ -91,6 +91,21 @@ fn check(data: &[u8], what: Block, profile: u8) -> Result<()> {
         profile + 1
     );
     ensure!(checksum_ok(data), "wrong checksum: {data:02x?}");
+    Ok(())
+}
+
+/// Makes this profile, counted from 0, the active one.
+pub fn set_profile(mouse: &mut impl Transport, profile: u8) -> Result<()> {
+    let (active, count) = active_profile(mouse)?;
+    ensure!(profile < count, "profile {} is turned off", profile + 1);
+    if active == profile {
+        return Ok(());
+    }
+    let (report, len) = Direct::ActiveProfile.report();
+    mouse.set(&[report, len as u8, profile, count])?;
+    wait_ready(mouse).context("switching the profile")?;
+    let (active, _) = active_profile(mouse)?;
+    ensure!(active == profile, "the mouse didn't switch the profile");
     Ok(())
 }
 

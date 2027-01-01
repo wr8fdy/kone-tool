@@ -13,12 +13,14 @@ pub const STAGES: usize = 5;
 pub const DPI_MIN: u16 = 50;
 /// Of the Air; see `Settings::dpi_max`.
 pub const DPI_MAX: u16 = 19_000;
-/// Taken from the Kain 120, which has the same record.
+/// This and the speed are from the Kain 120, which has the same record.
 const ULTRA_DPI_MAX: u16 = 16_000;
 pub const DPI_STEP: u16 = 50;
 /// Times per second that the mouse reports its position, by stored value.
 pub const RATES: [u16; 4] = [125, 250, 500, 1000];
+/// Of the Air; see `Settings::max_speed`.
 pub const MAX_SPEED: u8 = 8;
+const ULTRA_MAX_SPEED: u8 = 11;
 pub const MAX_IDLE_MINUTES: u8 = 30;
 /// Where each light of the Air is, by its place in the record. The first and
 /// the last one stored don't light up anything.
@@ -135,6 +137,13 @@ impl Settings {
         }
     }
 
+    pub fn max_speed(&self) -> u8 {
+        match self.model() {
+            Model::Air => MAX_SPEED,
+            Model::Ultra => ULTRA_MAX_SPEED,
+        }
+    }
+
     /// The lights that can be coloured, with their place in the record.
     pub fn lights(&self) -> &'static [(usize, &'static str)] {
         match self.model() {
@@ -239,7 +248,7 @@ impl Settings {
     }
 
     pub fn set_speed(&mut self, speed: u8) {
-        self.set(SPEED, speed.clamp(1, MAX_SPEED));
+        self.set(SPEED, speed.clamp(1, self.max_speed()));
     }
 
     pub fn brightness(&self) -> u8 {
@@ -313,6 +322,10 @@ impl Settings {
         let at = LIGHT + 5 * light + 1;
         self.0[at] = 0xff;
         self.0[at + 1..at + 4].copy_from_slice(&rgb);
+        if self.model() == Model::Ultra {
+            // A number in Swarm's palette, or this for any other colour.
+            self.0[at - 1] = 0xff;
+        }
         if self.model() == Model::Air
             && let Some(common) = self.common_colour()
         {
@@ -397,7 +410,7 @@ pub mod tests {
         assert_eq!(s.bytes(), real);
         s.set_light(2, [1, 2, 3]);
         let changed: Vec<_> = (0..61).filter(|&i| s.bytes()[i] != real[i]).collect();
-        assert_eq!(changed, [48, 49, 50]);
+        assert_eq!(changed, [46, 48, 49, 50]);
         let merged = merge(&real, &real, s.bytes()).unwrap();
         assert_eq!(merged, s);
         assert!(merge(&real, &real, &super::tests::real()).is_err());

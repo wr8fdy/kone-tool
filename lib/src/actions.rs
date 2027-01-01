@@ -4,6 +4,7 @@
 //! bytes, then the code (little endian).
 
 use crate::decode::{key_code, key_name, record};
+use crate::hid::Model;
 
 pub type Record = [u8; 4];
 
@@ -131,6 +132,17 @@ impl Group {
             })
     }
 
+    /// What is offered for this mouse. It isn't known yet how the Ultra's macros
+    /// work. Its relative, the Kain 120, only tells the PC about most media
+    /// keys and presses none of them.
+    pub fn choices_for(self, model: Model) -> Vec<Record> {
+        let mut choices = self.choices();
+        if model == Model::Ultra {
+            choices.retain(|r| !matches!(r, [.., 0x07] | [.., 0x01..=0x06, 0x03]));
+        }
+        choices
+    }
+
     pub fn choices(self) -> Vec<Record> {
         let plain = |list: &[(&str, u16)]| list.iter().map(|a| plain(a.1)).collect();
         match self {
@@ -227,6 +239,22 @@ mod tests {
             !names
                 .iter()
                 .any(|n| n.starts_with("Other") || n.starts_with("key "))
+        );
+    }
+
+    #[test]
+    fn offers_the_ultra_only_what_should_work() {
+        assert!(Group::Macro.choices_for(Model::Ultra).is_empty());
+        let media = Group::Media.choices_for(Model::Ultra);
+        let names: Vec<_> = media.into_iter().map(describe).collect();
+        assert_eq!(names, ["Volume up", "Volume down"]);
+        for group in Group::ALL {
+            assert_eq!(group.choices_for(Model::Air), group.choices());
+        }
+        let same = [Group::Mouse, Group::Key, Group::Device, Group::Off];
+        assert!(
+            same.iter()
+                .all(|g| g.choices_for(Model::Ultra) == g.choices())
         );
     }
 

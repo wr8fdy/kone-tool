@@ -194,8 +194,8 @@ see `lib/src/dock.rs`. Other reports, such as the factory reset, are never sent.
 The Kone Pure Ultra (`1e7d:2dd2`) speaks the protocol of the Kain 120, described in
 https://github.com/crt0512/rockcat-swarm. Seen on a real one with firmware 1.06:
 settings have 63 bytes, and the button table has 77, for nine inputs on two layers.
-It can only be read so far: `ultra-backup` saves it, and the applet and the
-settings window show it.
+The applet and the settings window support it, but without macros, copying
+profiles, and backups of the whole mouse; `ultra-backup` saves one to a file.
 
 Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
 

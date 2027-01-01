@@ -27,7 +27,7 @@ use crate::decode::record;
 use crate::hid::Model;
 use crate::link::{Block, Command, Commands, State, Update};
 use crate::notice;
-use crate::protocol::{PROFILES, SLOTS, with_button};
+use crate::protocol::{BUTTONS_LEN, PROFILES, with_button};
 use crate::settings::{self, Settings as Tuning};
 use crate::whole::{self, Now};
 
@@ -226,11 +226,6 @@ impl Session {
         self.commands.as_ref().map_or(Model::Air, Commands::model)
     }
 
-    /// Why nothing can be changed on this mouse at all.
-    pub fn read_only(&self) -> Option<&'static str> {
-        (self.model() == Model::Ultra).then_some("The Kone Pure Ultra can only be viewed so far.")
-    }
-
     /// Whether this mouse has anything to show there.
     pub fn has_page(&self, page: Page) -> bool {
         self.model() == Model::Air || !matches!(page, Page::Macros | Page::Dock | Page::Backup)
@@ -311,9 +306,7 @@ impl Session {
                 self.send(command);
             }
             Message::Profile(profile) => {
-                if self.read_only().is_none() {
-                    self.send(Command::Switch(profile));
-                }
+                self.send(Command::Switch(profile));
             }
             Message::Input(input) => {
                 self.input = input;
@@ -367,9 +360,7 @@ impl Session {
     /// Whether the changes are on the mouse, for the pages that have some.
     pub fn save_status(&self) -> String {
         let changed = self.changed();
-        if let Some(why) = self.read_only() {
-            why.into()
-        } else if !self.status.is_empty() {
+        if !self.status.is_empty() {
             self.status.clone()
         } else if changed.is_empty() {
             "Everything is saved on the mouse.".into()
@@ -467,8 +458,8 @@ impl Session {
 
     /// Why nothing can be copied now.
     pub fn copy_blocked(&self) -> Option<&'static str> {
-        if let Some(why) = self.read_only() {
-            return Some(why);
+        if self.model() == Model::Ultra {
+            return Some("Profiles of the Kone Pure Ultra can't be copied yet.");
         }
         let Some((from, to)) = self.copy_from_to() else {
             return Some("There is no other profile to copy to.");
@@ -932,9 +923,6 @@ impl Session {
     }
 
     fn edit(&mut self, key: Key, new: Vec<u8>) {
-        if self.read_only().is_some() {
-            return;
-        }
         let Some(data) = self.edited.get_mut(&key) else {
             return;
         };
@@ -1011,7 +999,12 @@ fn rebase(block: Block, now: &[u8], old: &[u8], mine: &[u8]) -> Vec<u8> {
     match block {
         Block::Buttons => {
             let mut table = now.to_vec();
-            for slot in 0..SLOTS {
+            let model = if now.len() == BUTTONS_LEN {
+                Model::Air
+            } else {
+                Model::Ultra
+            };
+            for slot in 0..2 * model.inputs() {
                 if record(mine, slot) != record(old, slot) {
                     table = with_button(&table, slot, record(mine, slot));
                 }
@@ -1388,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn only_shows_the_ultra() {
+    fn edits_the_ultra() {
         let mut app = Session::open();
         app.page = Page::Macros;
         let (commands, receiver) = Commands::new(Model::Ultra);
@@ -1414,12 +1407,27 @@ mod tests {
         app.update(Message::Layer(true));
         assert_eq!(record(&table, app.slot()), [0, 0, 1, 1], "its own layer");
 
-        app.tune(M::Set(Change::Rate(0)));
-        app.update(Message::Assign(actions::OFF));
-        app.update(Message::Profile(1));
-        assert!(app.changed().is_empty() && !app.can_apply());
         assert!(app.copy_blocked().is_some());
-        assert_eq!(receiver.try_iter().count(), 0, "nothing is written");
+        app.update(Message::Input(8));
+        app.update(Message::Assign([0, 0x49, 0, 6]));
+        // The mouse changed another button meanwhile.
+        let now = with_button(&table, 17 - 9, [0, 0, 3, 2]);
+        app.mouse(Update::Data(Block::Buttons, 2, now.clone()));
+        let merged = app.table().unwrap().clone();
+        assert_eq!(merged, with_button(&now, 17, [0, 0x49, 0, 6]));
+        app.apply();
+        assert!(
+            app.status.contains("no left click"),
+            "only on the other layer"
+        );
+        app.shifted = false;
+        app.input = 0;
+        app.update(Message::Assign([0, 0, 1, 1]));
+        app.tune(M::Set(Change::Rate(0)));
+        app.apply();
+        let sent: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|(m, _)| *m == Model::Ultra));
     }
 
     #[test]

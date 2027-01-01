@@ -19,8 +19,8 @@ const CHOSEN: &str = "chosen-mouse";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
-    /// Settings of this profile of the Air were written, counted from 0.
-    Settings(u8),
+    /// Settings of this profile were written, counted from 0.
+    Settings(Model, u8),
     Names,
     /// The panel is to show this mouse.
     Chosen(Model),
@@ -49,15 +49,22 @@ fn choose_in(dir: &Path, model: Model) -> io::Result<()> {
 
 /// Call it after writing settings to the mouse. Without it the applet only
 /// notices later, so errors don't matter.
-pub fn settings_written(profile: u8) {
+pub fn settings_written(model: Model, profile: u8) {
     if let Ok(dir) = backup::data_dir() {
-        let _ = tell(&dir, profile);
+        let _ = tell(&dir, model, profile);
     }
 }
 
-fn tell(dir: &Path, profile: u8) -> io::Result<()> {
+fn tell(dir: &Path, model: Model, profile: u8) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    fs::write(dir.join(CHANGED), profile.to_string())
+    fs::write(dir.join(CHANGED), format!("{profile} {}", model.name()))
+}
+
+fn told(dir: &Path) -> Option<Notice> {
+    let text = fs::read_to_string(dir.join(CHANGED)).ok()?;
+    let (profile, name) = text.split_once(' ')?;
+    let model = Model::ALL.into_iter().find(|m| m.name() == name)?;
+    Some(Notice::Settings(model, profile.parse().ok()?))
 }
 
 /// Waits for changes until `send` returns false.
@@ -92,8 +99,7 @@ fn watch_dir(dir: &Path, ready: impl FnOnce(), mut send: impl FnMut(Notice) -> b
             } else if name.starts_with(NAMES.as_bytes()) && name.ends_with(b".json") {
                 Some(Notice::Names)
             } else if name == CHANGED.as_bytes() {
-                let profile = fs::read_to_string(dir.join(CHANGED)).ok();
-                profile.and_then(|p| p.parse().ok()).map(Notice::Settings)
+                told(dir)
             } else {
                 None
             };
@@ -145,8 +151,10 @@ mod tests {
         });
         is_ready.recv().unwrap();
         let next = || receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-        tell(&dir, 4).unwrap();
-        assert_eq!(next(), Notice::Settings(4));
+        for model in Model::ALL {
+            tell(&dir, model, 4).unwrap();
+            assert_eq!(next(), Notice::Settings(model, 4));
+        }
         fs::write(dir.join("other"), "x").unwrap();
         choose_in(&dir, Model::Ultra).unwrap();
         assert_eq!(next(), Notice::Chosen(Model::Ultra));

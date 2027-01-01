@@ -260,10 +260,7 @@ impl cosmic::Application for App {
         (0..state.enabled)
             .map(|p| {
                 let on = p == state.profile;
-                let switch = self.session.read_only().is_none();
-                choice(self.session.profile.names.label(p), on, Do(M::Profile(p)))
-                    .on_press_maybe(switch.then_some(Do(M::Profile(p))))
-                    .into()
+                choice(self.session.profile.names.label(p), on, Do(M::Profile(p))).into()
             })
             .collect()
     }
@@ -477,16 +474,12 @@ impl App {
         } else {
             "Now"
         };
-        let title = text::title4(name);
-        let now_text = text::body(format!("{layer}: {name_now}"));
-        if self.session.read_only().is_some() {
-            return widget::column::with_children(vec![title.into(), now_text.into()])
-                .spacing(12)
-                .width(Length::Fixed(CHOICES))
-                .into();
-        }
+        let offered: Vec<_> = Group::ALL
+            .into_iter()
+            .filter(|g| !g.choices_for(self.model).is_empty())
+            .collect();
         let mut groups = widget::column::with_capacity(2).spacing(6);
-        for part in Group::ALL.chunks(3) {
+        for part in offered.chunks(3) {
             let buttons = part
                 .iter()
                 .map(|&g| choice(g.name(), g == self.session.group, Do(M::Group(g))).into());
@@ -497,7 +490,7 @@ impl App {
             .spacing(6)
             // Keeps the scrollbar off the buttons.
             .padding([0, 14, 0, 0]);
-        for pair in self.session.group.choices().chunks(2) {
+        for pair in self.session.group.choices_for(self.model).chunks(2) {
             let mut row = widget::row::with_capacity(2).spacing(6);
             for &action in pair {
                 let button = choice(
@@ -517,8 +510,8 @@ impl App {
                 .push(widget::button::standard("Open macros").on_press(Do(M::Page(Page::Macros))));
         }
         widget::column::with_children(vec![
-            title.into(),
-            now_text.into(),
+            text::title4(name).into(),
+            text::body(format!("{layer}: {name_now}")).into(),
             groups.into(),
             widget::scrollable(list).height(Length::Fill).into(),
         ])
@@ -528,9 +521,6 @@ impl App {
     }
 
     fn save_bar(&self) -> Element<'_, Message> {
-        if let Some(why) = self.session.read_only() {
-            return text::body(why).into();
-        }
         let undo = self.session.can_undo().then_some(Do(M::Undo));
         let apply = self.session.can_apply().then_some(Do(M::Apply));
         widget::row::with_children(vec![

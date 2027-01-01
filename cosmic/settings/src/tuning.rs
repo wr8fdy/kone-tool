@@ -7,7 +7,7 @@ use cosmic::widget::{self, text};
 use cosmic::{Apply, Element, Task, theme};
 
 use kone::settings::{
-    DPI_MIN, DPI_STEP, IDLE_EFFECTS, MAX_IDLE_MINUTES, MAX_SPEED, RATES, STAGES, STAY_ON, Settings,
+    DPI_MIN, DPI_STEP, IDLE_EFFECTS, MAX_IDLE_MINUTES, RATES, STAGES, STAY_ON, Settings,
 };
 
 use crate::choice;
@@ -225,10 +225,10 @@ fn light_effects<'a>(s: &Settings) -> Vec<Element<'a, Message>> {
         slider(
             "Effect speed",
             s.speed(),
-            1..=MAX_SPEED,
+            1..=s.max_speed(),
             slide(Change::Speed),
             Do(Tune::Released),
-            format!("{} of {MAX_SPEED}", s.speed()),
+            format!("{} of {}", s.speed(), s.max_speed()),
         ),
     ];
     if !air {

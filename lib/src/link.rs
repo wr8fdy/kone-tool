@@ -305,8 +305,14 @@ fn work(
         let only_looking = command == Command::Refresh;
         let result = hid::find_model(model).and_then(|device| match model {
             Model::Air => run(&device, command, send),
-            Model::Ultra => run_ultra(&device, &command),
+            Model::Ultra => {
+                let mut mouse = HidReports::open(&device.node)?;
+                run_ultra(&mut mouse, command, send, save_backup)
+            }
         });
+        if let Ok(Update::Written(Block::Settings, profile, _)) = result {
+            notice::settings_written(model, profile);
+        }
         refresh = next_refresh(refresh, result.is_err());
         let update = match result {
             Ok(update) => update,
@@ -322,28 +328,63 @@ fn work(
     }
 }
 
-/// Only reads so far.
-fn run_ultra(device: &DeviceInfo, command: &Command) -> Result<Update> {
-    let mut mouse = HidReports::open(&device.node)?;
-    match *command {
-        Command::Refresh => {
-            let (profile, enabled) = ultra::active_profile(&mut mouse)?;
-            Ok(Update::State(State {
-                profile,
-                enabled,
-                battery: None,
-            }))
+fn run_ultra(
+    mouse: &mut impl dock::Transport,
+    command: Command,
+    send: &impl Fn(Update) -> bool,
+    save: impl Fn(&str, u8, &[u8]) -> Result<()>,
+) -> Result<Update> {
+    let kind = |block| match block {
+        Block::Buttons => Ok(ultra::Block::Buttons),
+        Block::Settings => Ok(ultra::Block::Settings),
+        Block::LiftOff => anyhow::bail!("the lift-off distance of this mouse isn't known"),
+    };
+    match command {
+        Command::Refresh | Command::Choose(_) => {}
+        Command::Switch(profile) => ultra::set_profile(mouse, profile)?,
+        Command::Read(block, profile) => {
+            let data = ultra::block(mouse, kind(block)?, profile)?;
+            return Ok(Update::Data(block, profile, data));
         }
-        Command::Read(Block::Buttons, profile) => {
-            let data = ultra::block(&mut mouse, ultra::Block::Buttons, profile)?;
-            Ok(Update::Data(Block::Buttons, profile, data))
+        Command::Write {
+            block,
+            profile,
+            old,
+            new,
+        } => {
+            let kind = kind(block)?;
+            let now = ultra::block(mouse, kind, profile)?;
+            let new = if block == Block::Settings {
+                settings::merge(&now, &old, &new)?.bytes().to_vec()
+            } else {
+                if now != old {
+                    send(Update::Data(block, profile, now));
+                    anyhow::bail!("{}", changed_meanwhile(profile));
+                }
+                new
+            };
+            save(&format!("ultra-{kind:?}").to_lowercase(), profile, &now)?;
+            ultra::write(mouse, kind, profile, &new)?;
+            return Ok(Update::Written(block, profile, new));
         }
-        Command::Read(Block::Settings, profile) => {
-            let data = ultra::block(&mut mouse, ultra::Block::Settings, profile)?;
-            Ok(Update::Data(Block::Settings, profile, data))
+        Command::WriteMacro { .. } | Command::ReadMacro | Command::CheckMacro(_) => {
+            anyhow::bail!("macros aren't supported for this mouse yet")
         }
-        _ => anyhow::bail!("this isn't supported for the {} yet", device.model.name()),
+        Command::ReadDock | Command::WriteDock { .. } => unreachable!("see `work`"),
     }
+    let (profile, enabled) = ultra::active_profile(mouse)?;
+    Ok(Update::State(State {
+        profile,
+        enabled,
+        battery: None,
+    }))
+}
+
+fn changed_meanwhile(profile: u8) -> String {
+    format!(
+        "another program changed profile {}, so nothing was saved; check it and try again",
+        profile + 1
+    )
 }
 
 /// Soon after a failure, because another program may just have been using the
@@ -420,7 +461,6 @@ fn run(device: &DeviceInfo, command: Command, send: &impl Fn(Update) -> bool) ->
             let new = settings::merge(&now, &old, &new)?;
             save_backup("settings", profile, &now)?;
             mouse.write_settings(profile, &new)?;
-            notice::settings_written(profile);
             let data = new.bytes().to_vec();
             return Ok(Update::Written(Block::Settings, profile, data));
         }
@@ -433,10 +473,7 @@ fn run(device: &DeviceInfo, command: Command, send: &impl Fn(Update) -> bool) ->
             let now = mouse.buttons(profile)?;
             if now != old {
                 send(Update::Data(Block::Buttons, profile, now));
-                anyhow::bail!(
-                    "another program changed profile {}, so nothing was saved; check it and try again",
-                    profile + 1
-                );
+                anyhow::bail!("{}", changed_meanwhile(profile));
             }
             save_backup("buttons", profile, &now)?;
             mouse.write_buttons(profile, &new)?;
@@ -541,6 +578,78 @@ mod tests {
 
         let mut only_air = Shown::new(&[Air], None, Commands::new(Air).0);
         assert_eq!(follow(&mut only_air, &[Ultra]), (None, None));
+    }
+
+    /// Holds one record of the Ultra and its active profile.
+    struct Holding(Vec<u8>, u8);
+
+    impl dock::Transport for Holding {
+        fn get(&mut self, report: u8, _: usize) -> Result<Vec<u8>> {
+            Ok(match report {
+                4 => vec![4, 1, 0, 0],
+                5 => vec![5, 4, self.1, 5],
+                _ => self.0.clone(),
+            })
+        }
+
+        fn set(&mut self, data: &[u8]) -> Result<()> {
+            match data[0] {
+                4 => {}
+                5 => self.1 = data[2],
+                _ => self.0 = data.to_vec(),
+            }
+            Ok(())
+        }
+
+        fn wait(&mut self, _: Duration) {}
+    }
+
+    #[test]
+    fn changes_the_ultra() {
+        let crate::backup::Hex(held) = settings::tests::ULTRA.to_owned().try_into().unwrap();
+        let mut mouse = Holding(held.clone(), 0);
+        let saved = std::cell::RefCell::new(Vec::new());
+        let mut run = |command| {
+            run_ultra(&mut mouse, command, &|_| true, |what, profile, data| {
+                saved
+                    .borrow_mut()
+                    .push((what.to_owned(), profile, data.to_vec()));
+                Ok(())
+            })
+        };
+        let state = run(Command::Switch(3)).unwrap();
+        assert!(matches!(state, Update::State(State { profile: 3, .. })));
+        assert!(run(Command::Switch(5)).is_err());
+        assert!(run(Command::ReadMacro).is_err());
+
+        let mut new = settings::Settings::new(held.clone()).unwrap();
+        new.set_dpi(0, 450);
+        let written = run(Command::Write {
+            block: Block::Settings,
+            profile: 2,
+            old: held.clone(),
+            new: new.bytes().to_vec(),
+        });
+        let Update::Written(Block::Settings, 2, data) = written.unwrap() else {
+            panic!("not written")
+        };
+        assert_eq!(data, new.bytes());
+        assert_eq!(saved.take(), [("ultra-settings".to_owned(), 2, held)]);
+        assert_eq!(mouse.0, data);
+
+        // Buttons that changed meanwhile are left alone.
+        let mut table = vec![0; ultra::BUTTONS_LEN];
+        table[..3].copy_from_slice(&[7, 77, 2]);
+        let now = with_button(&table, 0, [0, 0, 1, 1]);
+        mouse.0 = now.clone();
+        let command = Command::Write {
+            block: Block::Buttons,
+            profile: 2,
+            old: with_button(&now, 1, [0, 0, 2, 1]),
+            new: with_button(&now, 2, [0, 0, 3, 1]),
+        };
+        let failed = run_ultra(&mut mouse, command, &|_| true, |_, _, _| Ok(()));
+        assert!(failed.is_err() && mouse.0 == now);
     }
 
     #[test]

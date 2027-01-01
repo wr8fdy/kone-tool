@@ -223,7 +223,7 @@ impl cosmic::Application for Applet {
                 content = content.push(
                     applet::menu_button(row)
                         .selected(active)
-                        .on_press_maybe(self.panel.can_switch().then_some(Message::Pick(profile))),
+                        .on_press(Message::Pick(profile)),
                 );
             }
         } else if self.panel.error.is_none() {

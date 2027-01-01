@@ -21,7 +21,7 @@ const WATCH_SLOT: u8 = 9;
 
 /// Back up and inspect the onboard memory of a ROCCAT Kone XP Air.
 ///
-/// A Kone Pure Ultra can only be backed up so far, with ultra-backup.
+/// For a Kone Pure Ultra there is only ultra-backup; the window can change it.
 ///
 /// Only profile, auto, write-macro, bind, restore-buttons and restore-settings
 /// change anything saved in the mouse, and only restore-dock in its dock.
@@ -530,7 +530,7 @@ fn restore_settings(profile: u8, saved: Vec<u8>) -> Result<()> {
     backup::write_private(&file, &before)?;
     println!("Previous settings saved to {}", file.display());
     mouse.write_settings(profile, &new)?;
-    kone::notice::settings_written(profile);
+    kone::notice::settings_written(hid::Model::Air, profile);
     println!("Written, and verified by reading back.");
     Ok(())
 }
