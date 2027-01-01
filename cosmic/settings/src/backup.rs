@@ -25,8 +25,8 @@ pub fn view<'a>(
     let save = widget::button::suggested("Back up now")
         .on_press_maybe(idle.then_some(Message::Save))
         .into();
-    let air = model == Model::Air;
-    let about = text::body(if air {
+    let tells = model.spec().tells_macros;
+    let about = text::body(if !tells {
         "Saves all five profiles with their buttons, sensor and lights, the lift-off distance, your profile names, and the macros this PC knows. It takes about 12 seconds."
     } else {
         "Saves all five profiles with their buttons, macros, sensor and lights, and your profile names."
@@ -71,7 +71,7 @@ pub fn view<'a>(
     if rows.is_empty() {
         rows.push(text::body("No backups yet.").into());
     } else {
-        if air {
+        if !tells {
             rows.push(widget::divider::horizontal::light().into());
             rows.push(
                 widget::checkbox(page.all_macros)

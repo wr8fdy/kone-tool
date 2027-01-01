@@ -173,6 +173,13 @@ A GTK or Qt version needs only `lib/`:
 The interface can still change; there are no releases yet. The library is
 GPL-3.0, so programs that use it and are distributed must be too.
 
+## Adding another mouse
+
+Write a module like `protocol/src/air.rs` or `ultra.rs` with a `SPEC`, which says
+what the mouse can do, and a `Mouse`, which reads and writes it. Add it to `Model`
+in `protocol/src/model.rs`, its picture to `lib/src/app/drawing.rs`, and its USB
+number to the udev rule. The programs ask the `SPEC` what to offer.
+
 ## Protocol
 
 - https://github.com/Keksuccino/Kone-XP-Air-Manager-MacOS (public domain; macro
@@ -215,7 +222,7 @@ Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
   17, probably one set for each direction. The first project above describes the
   second set as unused. The window always writes both.
 - The record has seven lights. The first and the last don't light up anything;
-  `LIGHTS` in `protocol/src/settings.rs` says where the others are.
+  `SPEC` in `protocol/src/air.rs` says where the others are.
 - The DPI buttons change the stage in use, which the mouse announces, but
   apparently not the stage in the settings record.
 - After a write the new macro can be read back only once it has been started.

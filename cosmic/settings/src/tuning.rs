@@ -12,7 +12,6 @@ use kone::settings::{
 
 use crate::choice;
 use kone::app::tuning::{Change, Message as Tune, dpi_at, position};
-use kone::hid::Model;
 
 const LABEL: f32 = 130.0;
 /// Width of the colours.
@@ -47,7 +46,7 @@ impl Picker {
 
     /// Shows the colour that the settings hold now.
     pub fn follow(&mut self, s: &Settings) {
-        self.show(s.light(self.light.unwrap_or(s.lights()[0].0)));
+        self.show(s.light(self.light.unwrap_or(s.spec().lights[0].0)));
     }
 
     pub fn show(&mut self, colour: [u8; 3]) {
@@ -107,7 +106,7 @@ fn parse_hex(s: &str) -> Option<[u8; 3]> {
 /// `lift_off` is missing until it has been read.
 pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
     let mut stages = widget::column::with_capacity(STAGES).spacing(8);
-    let max = s.dpi_max();
+    let max = s.spec().dpi_max;
     let on_count = (0..STAGES).filter(|&i| s.enabled(i)).count();
     for i in 0..STAGES {
         let (dpi, on) = (s.dpi(i), s.enabled(i));
@@ -156,7 +155,7 @@ pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
             text::body("Now calibrated to your surface. Choosing a height replaces that.").into(),
         );
     }
-    let air = s.model() == Model::Air;
+    let spec = s.spec();
     let mut parts = vec![
         text::title3("Sensor").into(),
         section(
@@ -166,7 +165,7 @@ pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
         ),
         section(
             "Polling rate",
-            if air {
+            if spec.battery {
                 "How often the mouse reports its position. A higher rate uses more battery."
             } else {
                 "How often the mouse reports its position."
@@ -174,14 +173,15 @@ pub fn sensor<'a>(s: &Settings, lift_off: Option<u8>) -> Element<'a, Message> {
             widget::row::with_children(rates.collect::<Vec<_>>()).spacing(6),
         ),
     ];
-    // It isn't known yet whether and where the Ultra has these.
-    if air {
+    if spec.angle_snapping {
         parts.push(section(
             "Angle snapping",
             "Straightens your movements. Usually off for games.",
             widget::toggler(s.angle_snapping())
                 .on_toggle(|on| Do(Tune::Set(Change::AngleSnapping(on)))),
         ));
+    }
+    if spec.lift_off {
         parts.push(section(
             "Lift-off distance",
             "How far you can lift the mouse before it stops tracking. The same for all profiles.",
@@ -202,17 +202,19 @@ fn light_effects<'a>(s: &Settings) -> Vec<Element<'a, Message>> {
     let slide = |change: fn(u8) -> Change| move |v| Do(Tune::Slide(change(v)));
     let effect = s.effect();
     let brightness = u32::from(s.brightness());
-    let air = s.model() == Model::Air;
+    let spec = s.spec();
     let mut parts = vec![
         text::title3("Lights").into(),
         section(
             "Effect",
-            if air {
+            if spec.battery {
                 "AIMO, Colour wave and Battery level choose colours by themselves."
             } else {
                 "AIMO and Colour wave choose colours by themselves."
             },
-            effects(s.effects(), effect, |e| Do(Tune::Set(Change::Effect(e)))),
+            effects(s.spec().effects, effect, |e| {
+                Do(Tune::Set(Change::Effect(e)))
+            }),
         ),
         slider(
             "Brightness",
@@ -225,13 +227,13 @@ fn light_effects<'a>(s: &Settings) -> Vec<Element<'a, Message>> {
         slider(
             "Effect speed",
             s.speed(),
-            1..=s.max_speed(),
+            1..=s.spec().max_speed,
             slide(Change::Speed),
             Do(Tune::Released),
-            format!("{} of {}", s.speed(), s.max_speed()),
+            format!("{} of {}", s.speed(), s.spec().max_speed),
         ),
     ];
-    if !air {
+    if !spec.idle_lights {
         return parts;
     }
     parts.push(section(
@@ -255,7 +257,7 @@ fn light_effects<'a>(s: &Settings) -> Vec<Element<'a, Message>> {
 }
 
 fn light_colours<'a>(s: &Settings, picker: &'a Picker) -> Vec<Element<'a, Message>> {
-    if s.model() == Model::Ultra {
+    if s.spec().lights.len() == 1 {
         let mut parts = vec![text::title4("Colour").into()];
         if s.has_own_colours() {
             parts.push(text::body("This effect chooses its own colours.").into());
@@ -274,7 +276,7 @@ fn light_colours<'a>(s: &Settings, picker: &'a Picker) -> Vec<Element<'a, Messag
     );
     // The wheel has a row of its own, so that the others are where they are
     // on the mouse.
-    let (wheel, body) = s.lights().split_at(1);
+    let (wheel, body) = s.spec().lights.split_at(1);
     for pair in std::iter::once(wheel).chain(body.chunks(2)) {
         let pair = pair.iter().map(|&(i, name)| {
             light_button(

@@ -1,7 +1,7 @@
 //! Shared by the command-line tool, the panel applet and the settings window.
 
 pub use kone_protocol as protocol;
-pub use kone_protocol::{actions, air, decode, dock, hid, mouse, settings, ultra};
+pub use kone_protocol::{actions, air, decode, dock, hid, model, mouse, settings, ultra};
 
 pub mod app;
 #[cfg(feature = "auto")]

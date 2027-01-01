@@ -132,15 +132,14 @@ impl Group {
             })
     }
 
-    /// What is offered for this mouse. The Ultra runs macros only once per press.
-    /// Its relative, the Kain 120, only tells the PC about most media keys and
-    /// presses none of them.
+    /// What is offered for this mouse: only what works on it.
     pub fn choices_for(self, model: Model) -> Vec<Record> {
+        let spec = model.spec();
+        if self == Self::Macro && !spec.loops_macros {
+            return vec![MACRO_ONCE];
+        }
         let mut choices = self.choices();
-        if model == Model::Ultra {
-            if self == Self::Macro {
-                return vec![MACRO_ONCE];
-            }
+        if !spec.media_keys {
             choices.retain(|r| !matches!(r, [_, _, 0x01..=0x06, 0x03]));
         }
         choices

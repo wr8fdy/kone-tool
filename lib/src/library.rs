@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, ensure};
 
 use crate::air::SLOTS;
-use crate::backup;
+use crate::backup::{self, marked};
 use crate::decode::Macro;
 use crate::hid::Model;
 use crate::protocol::{MACRO_LEN, PROFILES};
@@ -157,25 +157,16 @@ pub fn slot_of(id: &str) -> Option<(Model, u8, u8)> {
         .find(|&(m, p, s)| slot_id(m, p, s) == id)
 }
 
-/// Starts the ids of what was on the Ultra. Those of the Air have no such mark.
-const ULTRA: &str = "ultra-";
-
 /// The mouse that a macro with this id was read from.
 fn origin(id: &str) -> Model {
-    if id.starts_with(ULTRA) {
-        Model::Ultra
-    } else {
-        Model::Air
-    }
+    let marked = |m: &Model| m.spec().mark.is_some() && id.starts_with(&marked(*m, ""));
+    // Without a mark it is from the first mouse there was.
+    Model::ALL.into_iter().find(marked).unwrap_or(Model::Air)
 }
 
 /// Names a button in `Saved::id`.
 pub fn slot_id(model: Model, profile: u8, slot: u8) -> String {
-    let mark = match model {
-        Model::Air => "",
-        Model::Ultra => ULTRA,
-    };
-    format!("{mark}profile{}-slot{slot}", profile + 1)
+    marked(model, &format!("profile{}-slot{slot}", profile + 1))
 }
 
 pub struct Library {
@@ -251,10 +242,7 @@ impl Library {
         check(data)?;
         fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
-        let path = match model {
-            Model::Air => self.free_path("mouse", "bin")?,
-            Model::Ultra => self.free_path("ultra-mouse", "bin")?,
-        };
+        let path = self.free_path(&marked(model, "mouse"), "bin")?;
         backup::write_private(&path, data)?;
         self.entries.push(Entry {
             path,
@@ -349,10 +337,7 @@ pub struct OnMouse {
 
 impl OnMouse {
     pub fn default_dir(model: Model) -> Result<PathBuf> {
-        Ok(backup::data_dir()?.join(match model {
-            Model::Air => "on-mouse",
-            Model::Ultra => "on-mouse-ultra",
-        }))
+        Ok(backup::data_dir()?.join(backup::named_after(model, "on-mouse")))
     }
 
     pub fn of(model: Model) -> Result<Self> {

@@ -172,9 +172,10 @@ impl<'a> View<'a> {
         let decoded = known.and_then(|data| Some((data, Macro::decode(data).ok()?)));
         let Some((data, m)) = decoded else {
             page.push(
-                text::body(match self.page.model {
-                    Model::Air => "This PC hasn't seen this macro yet. Start it with its button, then press Save from mouse.",
-                    Model::Ultra => "The mouse has no macro for this button yet.",
+                text::body(if self.page.model.spec().tells_macros {
+                    "The mouse has no macro for this button yet."
+                } else {
+                    "This PC hasn't seen this macro yet. Start it with its button, then press Save from mouse."
                 })
                     .into(),
             );
@@ -215,8 +216,8 @@ impl<'a> View<'a> {
     }
 
     fn mouse_bar(&self, ready: bool, work: Option<Work>) -> Element<'a, Message> {
-        let ultra = self.page.model == Model::Ultra;
-        let status = if self.page.status.is_empty() && ultra {
+        let tells = self.page.model.spec().tells_macros;
+        let status = if self.page.status.is_empty() && tells {
             "These are the macros on the mouse."
         } else if self.page.status.is_empty() {
             "The mouse can't list its macros, so this shows what was last written or saved from here."
@@ -224,7 +225,7 @@ impl<'a> View<'a> {
             &self.page.status
         };
         let mut bar = vec![state(work, status)];
-        if !ultra {
+        if !tells {
             bar.push(
                 widget::button::standard("Save from mouse")
                     .on_press_maybe((ready && work.is_none()).then_some(Message::Read))
@@ -360,7 +361,7 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center);
                 let mut edit = vec![editor(&draft)];
                 // It describes keys that repeat.
-                if self.page.model == Model::Air {
+                if self.page.model.spec().loops_macros {
                     edit.insert(0, describe.into());
                 }
                 let edit = widget::column::with_children(edit);
@@ -581,8 +582,8 @@ impl<'a> View<'a> {
                 .on_press_maybe(on(picked && valid && table.is_some(), Message::Write))
                 .into(),
         ];
-        // Writing to the Ultra checks it already.
-        if self.page.model == Model::Air {
+        // Otherwise writing it checks it already.
+        if !self.page.model.spec().tells_macros {
             let check = widget::button::standard("Check")
                 .on_press_maybe(on(self.page.written.is_some(), Message::Check));
             second.insert(3, check.into());
@@ -619,9 +620,10 @@ fn head<'a>(draft: &Draft, model: Model) -> Element<'a, Message> {
         ("Once per press", Play::Once),
     ];
     let plays = plays.map(|(name, p)| choice(name, p == draft.play, Message::Play(p)).into());
-    let runs = match model {
-        Model::Air => widget::row::with_children(plays).spacing(6).into(),
-        Model::Ultra => text::body("Once per press. This mouse can't loop macros.").into(),
+    let runs = if model.spec().loops_macros {
+        widget::row::with_children(plays).spacing(6).into()
+    } else {
+        text::body("Once per press. This mouse can't loop macros.").into()
     };
     let name = input("Name", &draft.name, 300.0).on_input(Message::Name);
     let fields =

@@ -259,38 +259,7 @@ pub fn slot_name(slot: u8) -> String {
 }
 
 pub fn slot_name_on(model: Model, slot: u8) -> String {
-    const INPUTS: [&str; 15] = [
-        "Left",
-        "Right",
-        "Middle",
-        "Scroll up",
-        "Scroll down",
-        "Thumb T1",
-        "Thumb T2",
-        "Plus",
-        "Minus",
-        "Thumb T3",
-        "Thumb T4",
-        "Tilt left",
-        "Tilt right",
-        "Easy-Shift",
-        "Profile",
-    ];
-    const ULTRA: [&str; 9] = [
-        "Left",
-        "Right",
-        "Middle",
-        "Scroll up",
-        "Scroll down",
-        "Front thumb",
-        "Rear thumb",
-        "Front top",
-        "Rear top",
-    ];
-    let names = match model {
-        Model::Air => &INPUTS[..],
-        Model::Ultra => &ULTRA,
-    };
+    let names = model.spec().inputs;
     let shifted = usize::from(slot) >= names.len();
     let layer = if shifted { " (Easy-Shift held)" } else { "" };
     format!("{}{layer}", names[usize::from(slot) % names.len()])

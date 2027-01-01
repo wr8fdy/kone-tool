@@ -82,7 +82,7 @@ struct Reading {
 /// Everything there is to read, for all profiles.
 fn all_keys(model: Model) -> impl Iterator<Item = Key> {
     let profiles = (0..PROFILES).flat_map(|p| [(Block::Buttons, p), (Block::Settings, p)]);
-    profiles.chain((model == Model::Air).then_some(LIFT_OFF))
+    profiles.chain(model.spec().lift_off.then_some(LIFT_OFF))
 }
 
 /// About how much longer a macro takes than a table.
@@ -228,7 +228,7 @@ impl Session {
 
     /// Whether this mouse has anything to show there.
     pub fn has_page(&self, page: Page) -> bool {
-        self.model() == Model::Air || page != Page::Dock
+        self.model().spec().dock || page != Page::Dock
     }
 
     fn show(&mut self, model: Model) {
@@ -427,7 +427,7 @@ impl Session {
         // Read every time: the mouse's own buttons change the DPI stage.
         if matches!(self.page, Page::Sensor | Page::Lights) {
             self.send(Command::Read(Block::Settings, state.profile));
-            if self.model() == Model::Air {
+            if self.model().spec().lift_off {
                 self.send(Command::Read(Block::LiftOff, 0));
             }
         }
@@ -507,7 +507,7 @@ impl Session {
             Ok(plan) if plan.is_empty() => {
                 self.profile.status = if plan.skipped.is_empty() {
                     "They are already the same.".into()
-                } else if self.model() == Model::Ultra {
+                } else if self.model().spec().tells_macros {
                     "Only macros differ, and the mouse has none for those buttons.".into()
                 } else {
                     "Only macros differ, and those aren't saved on this PC. Start one, then use Save from mouse on the macros page.".into()

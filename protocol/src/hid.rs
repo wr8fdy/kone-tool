@@ -9,100 +9,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::PROFILES;
-use crate::air::{BUTTONS_LEN, REPORT_LEN, Report, Transport};
+use crate::air::{REPORT_LEN, Report, Transport};
+pub use crate::model::Model;
 use crate::settings::STAGES;
-use crate::ultra;
-
-/// Kone XP Air connected by cable: ROCCAT and Turtle Beach branded IDs.
-const WIRED_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb2), (0x10f5, 0x5015)];
-/// Its wireless receiver, under the same two brands.
-const RECEIVER_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb6), (0x10f5, 0x5017)];
 
 /// The charging dock.
 const DOCK_IDS: [(u16, u16); 2] = [(0x1e7d, 0x2cb8), (0x10f5, 0x5019)];
-/// The Kone Pure Ultra, which has only a cable.
-const ULTRA_ID: (u16, u16) = (0x1e7d, 0x2dd2);
-/// How its configuration interface starts: usage page 0xFF01 with report 4.
-/// Another interface has a report 4 too, but not as a feature report.
-const ULTRA_CONFIG: [u8; 9] = [0x06, 0x01, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x04];
-/// Vendor usage page 0xFF02, where it announces changes.
-const ULTRA_EVENTS: [u8; 3] = [0x06, 0x02, 0xff];
 /// Feature report 2 with 38 bytes, which only the dock's interface for the
 /// lights has.
 const DOCK_LIGHTS: [u8; 5] = [0x85, 0x02, 0x95, 0x26, 0xb1];
 
-/// Vendor usage page 0xFF03, which only the interface with the configuration
-/// reports has.
-const CONFIG_PAGE: [u8; 3] = [0x06, 0x03, 0xff];
-
 /// The panel applet uses the mouse for well under a second at a time.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
-
-/// The mice this tool knows. Everything that belongs to a mouse is kept by
-/// model, because the Air has other serial numbers on its cable and wireless.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Model {
-    Air,
-    Ultra,
-}
-
-impl Model {
-    pub const ALL: [Self; 2] = [Self::Air, Self::Ultra];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Air => "Kone XP Air",
-            Self::Ultra => "Kone Pure Ultra",
-        }
-    }
-
-    /// Everything that can be pressed or turned. The button table holds them
-    /// twice, the second time for while Easy-Shift is held.
-    pub fn inputs(self) -> u8 {
-        match self {
-            Self::Air => 15,
-            Self::Ultra => 9,
-        }
-    }
-
-    /// Whether the macro of any button can be read, and not only the one that was
-    /// started last.
-    pub fn tells_macros(self) -> bool {
-        self == Self::Ultra
-    }
-
-    /// The mouse that a button table of this length is from.
-    pub fn of_table(len: usize) -> Option<Self> {
-        match len {
-            BUTTONS_LEN => Some(Self::Air),
-            ultra::BUTTONS_LEN => Some(Self::Ultra),
-            _ => None,
-        }
-    }
-
-    pub fn of(id: (u16, u16)) -> Option<Self> {
-        if WIRED_IDS.contains(&id) || RECEIVER_IDS.contains(&id) {
-            Some(Self::Air)
-        } else {
-            (id == ULTRA_ID).then_some(Self::Ultra)
-        }
-    }
-
-    fn has_config(self, descriptor: &[u8]) -> bool {
-        match self {
-            Self::Air => is_config_interface(descriptor),
-            Self::Ultra => descriptor.starts_with(&ULTRA_CONFIG),
-        }
-    }
-
-    /// Whether it announces changes on this interface.
-    fn has_events(self, descriptor: &[u8]) -> bool {
-        match self {
-            Self::Air => is_config_interface(descriptor),
-            Self::Ultra => contains(descriptor, &ULTRA_EVENTS),
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -125,7 +43,7 @@ pub fn find() -> Result<DeviceInfo> {
 /// The mouse on the cable, or else the receiver. The receiver usually stays
 /// plugged in, but can't reach the mouse while that is on the cable.
 pub fn find_model(model: Model) -> Result<DeviceInfo> {
-    let mut found = scan(Model::has_config)?;
+    let mut found = scan(|m, d| (m.spec().has_config)(d))?;
     found.retain(|d| d.model == model);
     choose(model, found)
 }
@@ -133,7 +51,7 @@ pub fn find_model(model: Model) -> Result<DeviceInfo> {
 /// Each model that is there, even if there are two of one and `find_model`
 /// refuses to pick.
 pub fn connected() -> Vec<Model> {
-    let found = scan(Model::has_config).unwrap_or_default();
+    let found = scan(|m, d| (m.spec().has_config)(d)).unwrap_or_default();
     Model::ALL
         .into_iter()
         .filter(|m| found.iter().any(|d| d.model == *m))
@@ -180,7 +98,7 @@ fn describe(entry: &fs::DirEntry) -> Option<DeviceInfo> {
         product,
         name,
         release,
-        wireless: RECEIVER_IDS.contains(&(vendor, product)),
+        wireless: model.spec().receivers.contains(&(vendor, product)),
     })
 }
 
@@ -190,7 +108,7 @@ fn choose(model: Model, mut found: Vec<DeviceInfo>) -> Result<DeviceInfo> {
     }
     let name = model.name();
     match found.len() {
-        0 if model == Model::Air => {
+        0 if !model.spec().receivers.is_empty() => {
             bail!("no {name} found; connect its cable or its wireless receiver")
         }
         0 => bail!("no {name} found; connect its cable"),
@@ -220,11 +138,7 @@ fn parse_hid_id(uevent: &str) -> Option<(u16, u16)> {
     Some((vendor.try_into().ok()?, product.try_into().ok()?))
 }
 
-fn is_config_interface(descriptor: &[u8]) -> bool {
-    contains(descriptor, &CONFIG_PAGE)
-}
-
-fn contains(descriptor: &[u8], part: &[u8]) -> bool {
+pub(crate) fn contains(descriptor: &[u8], part: &[u8]) -> bool {
     descriptor.windows(part.len()).any(|w| w == part)
 }
 
@@ -250,7 +164,7 @@ pub struct Events(File, Model);
 impl Events {
     pub fn open(info: &DeviceInfo) -> Result<Self> {
         // The Ultra has an interface of its own for them.
-        let device = scan(Model::has_events)?
+        let device = scan(|m, d| (m.spec().has_events)(d))?
             .into_iter()
             .find(|d| (d.vendor, d.product) == (info.vendor, info.product));
         let node = device.context("the mouse announces nothing")?.node;
@@ -280,11 +194,7 @@ pub enum Event {
 /// `[8, ?, type, number from 1, ...]`, as documented by the macOS project. The
 /// Ultra's are said to be the same, but in report 3.
 fn parse_event(model: Model, report: &[u8]) -> Option<Event> {
-    let id = match model {
-        Model::Air => 0x08,
-        Model::Ultra => 0x03,
-    };
-    match *report.strip_prefix(&[id])? {
+    match *report.strip_prefix(&[model.spec().event_report])? {
         [_, 0x01 | 0x20, n @ 1..=PROFILES, ..] => Some(Event::Profile(n - 1)),
         [_, 0x03 | 0xb0, n, ..] if (1..=STAGES).contains(&n.into()) => Some(Event::DpiStage(n - 1)),
         _ => None,
@@ -540,8 +450,8 @@ mod tests {
         ];
         let pipe = [0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x02];
         let events = [0xc0, 0x06, 0x02, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03];
-        let kinds =
-            [&config[..], &pipe, &events].map(|d| (model.has_config(d), model.has_events(d)));
+        let kinds = [&config[..], &pipe, &events]
+            .map(|d| ((model.spec().has_config)(d), (model.spec().has_events)(d)));
         assert_eq!(kinds, [(true, false), (false, false), (false, true)]);
     }
 
@@ -552,7 +462,7 @@ mod tests {
             0xc0, 0x06, 0x03, 0xff, 0x0a, 0x00, 0xff, 0xa1, 0x01, 0x15, 0x00,
         ];
         let keyboard = [0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x02];
-        assert!(is_config_interface(&config));
-        assert!(!is_config_interface(&keyboard));
+        assert!((Model::Air.spec().has_config)(&config));
+        assert!(!(Model::Air.spec().has_config)(&keyboard));
     }
 }

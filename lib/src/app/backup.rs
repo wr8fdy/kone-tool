@@ -89,7 +89,7 @@ impl Page {
         let missing = whole::missing(b);
         self.status = match self.save(b) {
             Err(e) => format!("Nothing was saved: {e:#}"),
-            Ok(()) if self.model == Model::Ultra => {
+            Ok(()) if self.model.spec().tells_macros => {
                 let mut status = "Saved all profiles, their macros and their names.".to_string();
                 if !missing.is_empty() {
                     status += &format!(
@@ -173,11 +173,16 @@ fn explain(model: Model, plan: &Restore, names: &Names) -> String {
         format!("This changes: {}.", all.join(", "))
     };
     body += " What the mouse holds now is backed up first.";
-    match plan.macros {
-        0 => {}
-        n if model == Model::Ultra => body += &format!("\n\n{} on it, too.", macros(n)),
-        1 => body += "\n\nOne macro is written, which can take 15 seconds.",
-        n => body += &format!("\n\n{n} macros are written, each can take 15 seconds."),
+    match (plan.macros, model.spec().macro_seconds) {
+        (0, _) => {}
+        (1, None) => body += "\n\nOne macro is written.",
+        (n, None) => body += &format!("\n\n{n} macros are written."),
+        (1, Some(s)) => {
+            body += &format!("\n\nOne macro is written, which can take {s} seconds.");
+        }
+        (n, Some(s)) => {
+            body += &format!("\n\n{n} macros are written, each can take {s} seconds.");
+        }
     }
     if !plan.unknown.is_empty() {
         body += &format!(

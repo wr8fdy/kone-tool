@@ -21,10 +21,8 @@ pub struct Names {
 
 impl Names {
     pub fn default_path(model: Model) -> Result<PathBuf> {
-        Ok(backup::data_dir()?.join(match model {
-            Model::Air => "profile-names.json",
-            Model::Ultra => "profile-names-ultra.json",
-        }))
+        let name = backup::named_after(model, "profile-names");
+        Ok(backup::data_dir()?.join(format!("{name}.json")))
     }
 
     /// Without a file no profile has a name.

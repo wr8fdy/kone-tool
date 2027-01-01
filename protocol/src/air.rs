@@ -14,6 +14,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::decode::Macro;
+use crate::hid::{HidRaw, contains};
+use crate::model::Spec;
 use crate::mouse::{Asleep, Block, Mouse, Progress, State};
 use crate::settings::Settings;
 use crate::{MACRO_LEN, PROFILES, check_block, checksum_ok};
@@ -30,6 +32,81 @@ const TARGET_WIRELESS: u8 = 1;
 pub const SLOTS: u8 = 30;
 pub const SETTINGS_LEN: usize = 78;
 pub const BUTTONS_LEN: usize = 125;
+
+/// Vendor usage page 0xFF03, which only the interface with the configuration
+/// reports has.
+const CONFIG_PAGE: [u8; 3] = [0x06, 0x03, 0xff];
+
+pub static SPEC: Spec = Spec {
+    name: "Kone XP Air",
+    mark: None,
+
+    // ROCCAT and Turtle Beach branded.
+    wired: &[(0x1e7d, 0x2cb2), (0x10f5, 0x5015)],
+    receivers: &[(0x1e7d, 0x2cb6), (0x10f5, 0x5017)],
+    has_config: |descriptor| contains(descriptor, &CONFIG_PAGE),
+    has_events: |descriptor| contains(descriptor, &CONFIG_PAGE),
+    event_report: 0x08,
+    open: |device| Ok(Box::new(Air::connect(HidRaw::open(device)?)?)),
+
+    inputs: &[
+        "Left",
+        "Right",
+        "Middle",
+        "Scroll up",
+        "Scroll down",
+        "Thumb T1",
+        "Thumb T2",
+        "Plus",
+        "Minus",
+        "Thumb T3",
+        "Thumb T4",
+        "Tilt left",
+        "Tilt right",
+        "Easy-Shift",
+        "Profile",
+    ],
+    buttons_len: BUTTONS_LEN,
+    media_keys: true,
+
+    macro_slots: &[
+        9, 10, 5, 6, 7, 8, 11, 12, 2, 24, 25, 20, 21, 22, 23, 26, 27, 17,
+    ],
+    loops_macros: true,
+    tells_macros: false,
+    macro_seconds: Some(15),
+
+    settings_len: SETTINGS_LEN,
+    dpi_max: 19_000,
+    dpi_unit: 1,
+    angle_snapping: true,
+    lift_off: true,
+    battery: true,
+
+    effects: &[
+        (1, "Steady"),
+        (2, "Blink"),
+        (3, "Breathing"),
+        (4, "Heartbeat"),
+        (5, "Photon"),
+        (9, "AIMO"),
+        (10, "Colour wave"),
+        (19, "Battery level"),
+    ],
+    max_speed: 8,
+    // The first and the last one stored don't light up anything.
+    lights: &[
+        (1, "Wheel"),
+        (2, "Top left"),
+        (3, "Top right"),
+        (4, "Bottom left"),
+        (5, "Bottom right"),
+    ],
+    palette: false,
+    switch_colour: Some(73),
+    idle_lights: true,
+    dock: true,
+};
 
 /// Two steps that ask the receiver, not the mouse, whether a mouse is connected.
 const OP_LINK: [u8; 2] = [0x04, 0x05];

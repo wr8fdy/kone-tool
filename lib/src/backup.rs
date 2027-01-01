@@ -10,10 +10,8 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::air::{BUTTONS_LEN, SETTINGS_LEN};
 use crate::hid::Model;
 use crate::protocol::MACRO_LEN;
-use crate::ultra;
 
 const FORMAT: u32 = 2;
 
@@ -82,6 +80,18 @@ impl TryFrom<String> for Hex {
         }
         Ok(Self(digits.chunks(2).map(|p| p[0] << 4 | p[1]).collect()))
     }
+}
+
+/// Starts the name of something that belongs to this mouse.
+pub fn marked(model: Model, name: &str) -> String {
+    let mark = model.spec().mark;
+    mark.map_or_else(|| name.into(), |mark| format!("{mark}-{name}"))
+}
+
+/// The same for folders and files that hold all there is of one kind.
+pub fn named_after(model: Model, name: &str) -> String {
+    let mark = model.spec().mark;
+    mark.map_or_else(|| name.into(), |mark| format!("{name}-{mark}"))
 }
 
 /// Where the programs keep backups and macros.
@@ -156,14 +166,11 @@ impl Backup {
             backup.format
         );
         let model = backup.model().unwrap_or(Model::Air);
-        let (settings, buttons) = match model {
-            Model::Air => (SETTINGS_LEN, BUTTONS_LEN),
-            Model::Ultra => (ultra::SETTINGS_LEN, ultra::BUTTONS_LEN),
-        };
+        let spec = model.spec();
         for p in &backup.profiles {
             let ok = |h: &Option<Hex>, len| h.as_ref().is_none_or(|h| h.0.len() == len);
             ensure!(
-                ok(&p.settings, settings) && ok(&p.buttons, buttons),
+                ok(&p.settings, spec.settings_len) && ok(&p.buttons, spec.buttons_len),
                 "profile {} is damaged",
                 p.index
             );

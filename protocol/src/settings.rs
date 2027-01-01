@@ -5,56 +5,15 @@
 
 use anyhow::{Result, ensure};
 
-use crate::air::SETTINGS_LEN;
-use crate::hid::Model;
-use crate::ultra;
+use crate::model::{Model, Spec};
 use crate::{check_block, set_checksum};
 
 pub const STAGES: usize = 5;
 pub const DPI_MIN: u16 = 50;
-/// Of the Air; see `Settings::dpi_max`.
-pub const DPI_MAX: u16 = 19_000;
-/// This and the speed are from the Kain 120, which has the same record.
-const ULTRA_DPI_MAX: u16 = 16_000;
 pub const DPI_STEP: u16 = 50;
 /// Times per second that the mouse reports its position, by stored value.
 pub const RATES: [u16; 4] = [125, 250, 500, 1000];
-/// Of the Air; see `Settings::max_speed`.
-pub const MAX_SPEED: u8 = 8;
-const ULTRA_MAX_SPEED: u8 = 11;
 pub const MAX_IDLE_MINUTES: u8 = 30;
-/// Where each light of the Air is, by its place in the record. The first and
-/// the last one stored don't light up anything.
-pub const LIGHTS: [(usize, &str); 5] = [
-    (1, "Wheel"),
-    (2, "Top left"),
-    (3, "Top right"),
-    (4, "Bottom left"),
-    (5, "Bottom right"),
-];
-
-/// The record has two more, but no effect shows them.
-const ULTRA_LIGHTS: [(usize, &str); 1] = [(0, "Colour")];
-
-/// What the lights do, by stored value.
-pub const EFFECTS: [(u8, &str); 8] = [
-    (1, "Steady"),
-    (2, "Blink"),
-    (3, "Breathing"),
-    (4, "Heartbeat"),
-    (5, "Photon"),
-    (9, "AIMO"),
-    (10, "Colour wave"),
-    (19, "Battery level"),
-];
-const ULTRA_EFFECTS: [(u8, &str); 6] = [
-    (1, "Steady"),
-    (2, "Blink"),
-    (3, "Breathing"),
-    (4, "Heartbeat"),
-    (9, "AIMO"),
-    (10, "Colour wave"),
-];
 /// These choose the colours by themselves.
 const OWN_COLOURS: [u8; 3] = [9, 10, 19];
 pub const STAY_ON: u8 = 255;
@@ -83,17 +42,13 @@ const IDLE_MINUTES: usize = 33;
 const IDLE_EFFECT: usize = 34;
 /// Number, strength, red, green and blue for each light.
 const LIGHT: usize = 36;
-/// Red, green and blue of one more colour. It seems to be what the mouse shows
-/// for a moment when it switches to the profile.
-const SWITCH_COLOUR: usize = 73;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings(Vec<u8>);
 
 impl Settings {
     pub fn new(data: Vec<u8>) -> Result<Self> {
         ensure!(
-            [SETTINGS_LEN, ultra::SETTINGS_LEN].contains(&data.len()),
+            Model::of_settings(data.len()).is_some(),
             "not a settings record"
         );
         check_block(&data, 0x06, data[2])?;
@@ -101,7 +56,7 @@ impl Settings {
         for i in 0..STAGES {
             let dpi = new.dpi(i);
             ensure!(
-                (DPI_MIN..=new.dpi_max()).contains(&dpi) && dpi.is_multiple_of(DPI_STEP),
+                (DPI_MIN..=new.spec().dpi_max).contains(&dpi) && dpi.is_multiple_of(DPI_STEP),
                 "stage {} has an impossible DPI, {dpi}",
                 i + 1
             );
@@ -124,48 +79,12 @@ impl Settings {
     }
 
     pub fn model(&self) -> Model {
-        if self.0.len() == SETTINGS_LEN {
-            Model::Air
-        } else {
-            Model::Ultra
-        }
+        Model::of_settings(self.0.len()).expect("checked by `new`")
     }
 
-    pub fn dpi_max(&self) -> u16 {
-        match self.model() {
-            Model::Air => DPI_MAX,
-            Model::Ultra => ULTRA_DPI_MAX,
-        }
-    }
-
-    pub fn max_speed(&self) -> u8 {
-        match self.model() {
-            Model::Air => MAX_SPEED,
-            Model::Ultra => ULTRA_MAX_SPEED,
-        }
-    }
-
-    /// The lights that can be coloured, with their place in the record.
-    pub fn lights(&self) -> &'static [(usize, &'static str)] {
-        match self.model() {
-            Model::Air => &LIGHTS,
-            Model::Ultra => &ULTRA_LIGHTS,
-        }
-    }
-
-    pub fn effects(&self) -> &'static [(u8, &'static str)] {
-        match self.model() {
-            Model::Air => &EFFECTS,
-            Model::Ultra => &ULTRA_EFFECTS,
-        }
-    }
-
-    /// How much DPI one step of the stored number is.
-    fn dpi_unit(&self) -> u16 {
-        match self.model() {
-            Model::Air => 1,
-            Model::Ultra => DPI_STEP,
-        }
+    /// What the mouse that it belongs to can do.
+    pub fn spec(&self) -> &'static Spec {
+        self.model().spec()
     }
 
     fn set(&mut self, at: usize, value: u8) {
@@ -176,13 +95,13 @@ impl Settings {
     pub fn dpi(&self, stage: usize) -> u16 {
         let at = DPI + 2 * stage;
         let stored = u16::from_le_bytes([self.0[at], self.0[at + 1]]);
-        stored.saturating_mul(self.dpi_unit())
+        stored.saturating_mul(self.spec().dpi_unit)
     }
 
     /// Rounds to what the sensor can do.
     pub fn set_dpi(&mut self, stage: usize, dpi: u16) {
-        let steps = (dpi.clamp(DPI_MIN, self.dpi_max()) + DPI_STEP / 2) / DPI_STEP;
-        let value = (steps * DPI_STEP / self.dpi_unit()).to_le_bytes();
+        let steps = (dpi.clamp(DPI_MIN, self.spec().dpi_max) + DPI_STEP / 2) / DPI_STEP;
+        let value = (steps * DPI_STEP / self.spec().dpi_unit).to_le_bytes();
         // The published notes describe the second copy as unused and zero.
         let copied = self.0[DPI_COPY..DPI_COPY + 2 * STAGES] != [0; 2 * STAGES];
         let places = if copied { &[DPI, DPI_COPY][..] } else { &[DPI] };
@@ -249,7 +168,7 @@ impl Settings {
     }
 
     pub fn set_speed(&mut self, speed: u8) {
-        self.set(SPEED, speed.clamp(1, self.max_speed()));
+        self.set(SPEED, speed.clamp(1, self.spec().max_speed));
     }
 
     pub fn brightness(&self) -> u8 {
@@ -312,7 +231,8 @@ impl Settings {
 
     fn common_colour(&self) -> Option<[u8; 3]> {
         let lit: Vec<_> = self
-            .lights()
+            .spec()
+            .lights
             .iter()
             .map(|&(light, _)| self.light(light))
             .filter(|rgb| *rgb != [0; 3])
@@ -328,14 +248,13 @@ impl Settings {
         let at = LIGHT + 5 * light + 1;
         self.0[at] = 0xff;
         self.0[at + 1..at + 4].copy_from_slice(&rgb);
-        if self.model() == Model::Ultra {
-            // A number in Swarm's palette, or this for any other colour.
+        if self.spec().palette {
             self.0[at - 1] = 0xff;
         }
-        if self.model() == Model::Air
+        if let Some(at) = self.spec().switch_colour
             && let Some(common) = self.common_colour()
         {
-            self.0[SWITCH_COLOUR..SWITCH_COLOUR + 3].copy_from_slice(&common);
+            self.0[at..at + 3].copy_from_slice(&common);
         }
         set_checksum(&mut self.0);
     }
@@ -367,6 +286,7 @@ pub fn merge(now: &[u8], old: &[u8], new: &[u8]) -> Result<Settings> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::air::{SETTINGS_LEN, SPEC};
     use crate::samples::{air_settings as real, ultra_settings};
 
     fn differing(a: &[u8], b: &[u8]) -> Vec<usize> {
@@ -510,7 +430,7 @@ mod tests {
     fn the_colour_for_switching_follows_the_lights() {
         let mut s = Settings::new(real()).unwrap();
         assert_eq!(s.bytes()[71..76], [1, 0x64, 0xf6, 0xff, 0x39]);
-        for (light, _) in LIGHTS {
+        for &(light, _) in SPEC.lights {
             s.set_light(light, [255; 3]);
         }
         assert_eq!(s.bytes()[71..76], [1, 0x64, 255, 255, 255]);
@@ -521,7 +441,7 @@ mod tests {
     #[test]
     fn finds_the_main_colour() {
         let mut s = Settings::new(real()).unwrap();
-        for (light, _) in LIGHTS {
+        for &(light, _) in SPEC.lights {
             s.set_light(light, [light as u8, 0, 0]);
         }
         assert_eq!(s.main_colour(), Some([1, 0, 0]), "the wheel's");

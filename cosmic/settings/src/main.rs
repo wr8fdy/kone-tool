@@ -505,9 +505,10 @@ impl App {
         }
         if self.session.group == Group::Macro {
             list = list.push(text::body(
-                match self.model {
-                    Model::Air => "Runs the macro stored for this button. The macros page puts another macro on it, also one that runs once per press.",
-                    Model::Ultra => "Runs the macro stored for this button once per press. The macros page puts another macro on it.",
+                if self.model.spec().loops_macros {
+                    "Runs the macro stored for this button. The macros page puts another macro on it, also one that runs once per press."
+                } else {
+                    "Runs the macro stored for this button once per press. The macros page puts another macro on it."
                 },
             ));
             list = list

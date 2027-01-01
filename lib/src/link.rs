@@ -375,7 +375,7 @@ fn run(
                 "that button is the only left click of profile {}",
                 profile + 1
             );
-            if model.tells_macros()
+            if model.spec().tells_macros
                 && let Some(held) = mouse.read_macro(profile, slot, progress)?
                 && held != data
             {
@@ -411,7 +411,7 @@ fn send_macros(
     table: &[u8],
     send: &impl Fn(Update) -> bool,
 ) {
-    if !model.tells_macros() {
+    if !model.spec().tells_macros {
         return;
     }
     for slot in (0..2 * model.inputs()).filter(|&s| macro_trigger(table, s).is_some()) {
@@ -461,11 +461,8 @@ fn run_dock(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> 
 }
 
 fn save_backup(model: Model, what: &str, profile: u8, data: &[u8]) -> Result<()> {
-    let mark = match model {
-        Model::Air => "",
-        Model::Ultra => "ultra-",
-    };
-    save_file(&format!("{mark}{what}-profile{}", profile + 1), data)
+    let name = format!("{what}-profile{}", profile + 1);
+    save_file(&backup::marked(model, &name), data)
 }
 
 fn save_file(name: &str, data: &[u8]) -> Result<()> {

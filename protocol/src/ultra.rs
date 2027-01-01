@@ -14,12 +14,76 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::actions::has_left_click;
-use crate::hid::{Model, Reports};
+use crate::hid::{HidReports, Reports, contains};
+use crate::model::{Model, Spec};
 use crate::mouse::{Block, Mouse, Progress, State};
 use crate::{MACRO_LEN, PROFILES, checksum_ok};
 
 pub const SETTINGS_LEN: usize = 63;
 pub const BUTTONS_LEN: usize = 77;
+
+/// How its configuration interface starts: usage page 0xFF01 with report 4.
+/// Another interface has a report 4 too, but not as a feature report.
+const CONFIG: [u8; 9] = [0x06, 0x01, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x04];
+/// Vendor usage page 0xFF02, where it announces changes.
+const EVENTS: [u8; 3] = [0x06, 0x02, 0xff];
+
+/// The limits of DPI and speed, and that the media keys don't work, are from the
+/// Kain 120, which has the same records.
+pub static SPEC: Spec = Spec {
+    name: "Kone Pure Ultra",
+    mark: Some("ultra"),
+
+    wired: &[(0x1e7d, 0x2dd2)],
+    receivers: &[],
+    has_config: |descriptor| descriptor.starts_with(&CONFIG),
+    has_events: |descriptor| contains(descriptor, &EVENTS),
+    event_report: 0x03,
+    open: |device| Ok(Box::new(Ultra(HidReports::open(&device.node)?))),
+
+    inputs: &[
+        "Left",
+        "Right",
+        "Middle",
+        "Scroll up",
+        "Scroll down",
+        "Front thumb",
+        "Rear thumb",
+        "Front top",
+        "Rear top",
+    ],
+    buttons_len: BUTTONS_LEN,
+    media_keys: false,
+
+    macro_slots: &[7, 8, 5, 6, 2, 16, 17, 14, 15, 11],
+    loops_macros: false,
+    tells_macros: true,
+    macro_seconds: None,
+
+    settings_len: SETTINGS_LEN,
+    dpi_max: 16_000,
+    dpi_unit: 50,
+    // It isn't known yet whether and where it has these.
+    angle_snapping: false,
+    lift_off: false,
+    battery: false,
+
+    effects: &[
+        (1, "Steady"),
+        (2, "Blink"),
+        (3, "Breathing"),
+        (4, "Heartbeat"),
+        (9, "AIMO"),
+        (10, "Colour wave"),
+    ],
+    max_speed: 11,
+    // The record has two more, but no effect shows them.
+    lights: &[(0, "Colour")],
+    palette: true,
+    switch_colour: None,
+    idle_lights: false,
+    dock: false,
+};
 
 const CONTROL: u8 = 4;
 const CONTROL_LEN: usize = 4;

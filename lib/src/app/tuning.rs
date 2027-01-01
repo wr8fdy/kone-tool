@@ -34,7 +34,10 @@ impl Change {
             Self::IdleMinutes(minutes) => s.set_idle_minutes(minutes),
             Self::Light(Some(light), rgb) => s.set_light(light, rgb),
             Self::Light(None, rgb) => {
-                s.lights().iter().for_each(|&(i, _)| s.set_light(i, rgb));
+                s.spec()
+                    .lights
+                    .iter()
+                    .for_each(|&(i, _)| s.set_light(i, rgb));
             }
         }
     }
@@ -64,7 +67,8 @@ pub fn dpi_at(position: f32, max: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{DPI_MAX, DPI_STEP};
+    use crate::settings::DPI_STEP;
+    const DPI_MAX: u16 = crate::air::SPEC.dpi_max;
 
     #[test]
     fn slider_reaches_every_dpi_it_shows() {

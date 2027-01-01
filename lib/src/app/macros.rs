@@ -17,12 +17,6 @@ use crate::library::{self, Backups, Content, Library, OnMouse, Saved};
 use crate::script;
 use crate::timers::{MacroFile, Play, Random, Step, Timer, timers_from_text};
 
-/// Buttons that may hold a macro. Without the plain clicks and scrolling, which
-/// are easy to miss, and Easy-Shift itself.
-pub const TARGETS: [u8; 18] = [
-    9, 10, 5, 6, 7, 8, 11, 12, 2, 24, 25, 20, 21, 22, 23, 26, 27, 17,
-];
-const ULTRA_TARGETS: [u8; 10] = [7, 8, 5, 6, 2, 16, 17, 14, 15, 11];
 const MAX_BACKUPS: usize = 40;
 
 /// The parts of the page. They are apart because a macro on the mouse and its
@@ -340,7 +334,7 @@ impl Page {
         Self {
             model: Model::Air,
             place: Place::Mouse,
-            live: TARGETS[0],
+            live: Model::Air.spec().macro_slots[0],
             backups,
             saved: Vec::new(),
             mode: Mode::Edit,
@@ -372,16 +366,13 @@ impl Page {
 
     /// Buttons that may hold a macro.
     pub fn targets(&self) -> &'static [u8] {
-        match self.model {
-            Model::Air => &TARGETS,
-            Model::Ultra => &ULTRA_TARGETS,
-        }
+        self.model.spec().macro_slots
     }
 
-    /// The Ultra runs every macro once per press, whatever the file says. That
-    /// stays as it is, for the Air.
+    /// Some mice run every macro once per press, whatever the file says. That
+    /// stays as it is, for the others.
     fn fit(&self, mut m: Macro) -> Macro {
-        if self.model == Model::Ultra {
+        if !self.model.spec().loops_macros {
             m.playback = Play::Once.playback();
         }
         m
@@ -545,7 +536,7 @@ impl Page {
     /// Macros read from a mouse don't say how their button ran them. Swarm's
     /// looping ones were all started and stopped by a press.
     pub fn play(&self) -> Play {
-        if self.model == Model::Ultra {
+        if !self.model.spec().loops_macros {
             return Play::Once;
         }
         match (self.draft(), self.build()) {
@@ -656,8 +647,8 @@ impl Page {
                 held.is_some_and(|h| library::body(&h) == library::body(&wanted))
             })
         };
-        let ultra = self.model == Model::Ultra;
-        if let Some(i) = library.find(data).or_else(|| ultra.then(same)?) {
+        let only_once = !self.model.spec().loops_macros;
+        if let Some(i) = library.find(data).or_else(|| only_once.then(same)?) {
             return Some((i, true));
         }
         let name = Macro::decode(data).ok()?.name;
@@ -696,7 +687,7 @@ impl Page {
             .map(|n| format!("New macro {n}"))
             .find(|n| library.entries.iter().all(|e| e.content.name() != *n))
             .context("no free name")?;
-        let file = if self.model == Model::Ultra {
+        let file = if !self.model.spec().loops_macros {
             let step = |down, after_ms| Step {
                 key: "1".into(),
                 down,
@@ -777,7 +768,7 @@ impl Page {
                 let _ = on_mouse.set(data);
             }
             let place = place(self.model, data[3], data[4]);
-            if self.model == Model::Ultra {
+            if self.model.spec().tells_macros {
                 self.status = format!("Written and checked. Press {place} to run it.");
                 return;
             }
@@ -977,8 +968,8 @@ impl Page {
             Message::Write => {
                 let table = table.context("the mouse's buttons aren't read yet")?;
                 let slot = self.targets()[self.target];
-                // The Ultra tells if there is nothing to replace.
-                let none = self.model == Model::Ultra
+                // Some mice tell if there is nothing to replace.
+                let none = self.model.spec().tells_macros
                     && self.held().is_some_and(|h| h.get(profile, slot).is_none());
                 if macro_trigger(table, slot).is_some() && !none {
                     self.question = Some(Question::Replace);
@@ -1106,11 +1097,15 @@ mod tests {
         let Some(Request::Write { data, button }) = send(&mut p, Message::Write, &table) else {
             panic!("not written: {}", p.status);
         };
-        assert_eq!(&data[3..5], [2, TARGETS[0]]);
+        assert_eq!(&data[3..5], [2, Model::Air.spec().macro_slots[0]]);
         assert_eq!(button, actions::MACRO_TOGGLE);
         assert!(!p.unsaved(), "writing also saves");
 
-        let taken = with_button(&table, TARGETS[0], actions::MACRO_HOLD);
+        let taken = with_button(
+            &table,
+            Model::Air.spec().macro_slots[0],
+            actions::MACRO_HOLD,
+        );
         assert_eq!(send(&mut p, Message::Write, &taken), None);
         assert_eq!(send(&mut p, Message::Cancel, &taken), None);
         assert_eq!(send(&mut p, Message::Confirm, &taken), None);
@@ -1131,9 +1126,15 @@ mod tests {
 
         // The name shows up once the write is confirmed, and reading adds nothing.
         let action = button;
-        assert_eq!(p.describe(2, TARGETS[0], action), "Macro, name unknown");
+        assert_eq!(
+            p.describe(2, Model::Air.spec().macro_slots[0], action),
+            "Macro, name unknown"
+        );
         p.written();
-        assert_eq!(p.describe(2, TARGETS[0], action), "Macro: New macro 1");
+        assert_eq!(
+            p.describe(2, Model::Air.spec().macro_slots[0], action),
+            "Macro: New macro 1"
+        );
         let known = p.library.as_ref().unwrap().entries.len();
         p.read(&data);
         assert!(p.status.starts_with("Saved"), "{}", p.status);
@@ -1164,17 +1165,24 @@ mod tests {
             events: vec![event(0, 1, true), event(7, 10, false)],
             tail: 7,
         };
-        m.encode(4, TARGETS[1]).unwrap()
+        m.encode(4, Model::Air.spec().macro_slots[1]).unwrap()
     }
 
     #[test]
     fn edits_a_macro_from_the_mouse_and_can_go_back() {
         let mut p = page("live");
-        let table = with_button(&[0; BUTTONS_LEN], TARGETS[1], actions::MACRO_TOGGLE);
+        let table = with_button(
+            &[0; BUTTONS_LEN],
+            Model::Air.spec().macro_slots[1],
+            actions::MACRO_TOGGLE,
+        );
         let send = |p: &mut Page, m| p.update(m, 4, Some(&table));
         let data = record_from_swarm();
         p.read(&data);
-        assert_eq!((p.live, p.pc_copy(&data)), (TARGETS[1], Some((0, true))));
+        assert_eq!(
+            (p.live, p.pc_copy(&data)),
+            (Model::Air.spec().macro_slots[1], Some((0, true)))
+        );
 
         // An untouched record is written exactly as it was read.
         send(&mut p, Message::Open);
@@ -1196,7 +1204,7 @@ mod tests {
         assert_eq!(p.pc_copy(&data), Some((0, false)), "same name, other keys");
 
         send(&mut p, Message::Place(Place::Backups));
-        let slot = library::slot_id(Model::Air, 4, TARGETS[1]);
+        let slot = library::slot_id(Model::Air, 4, Model::Air.spec().macro_slots[1]);
         let on_mouse = p.saved.iter().position(|s| s.id == slot).unwrap();
         let edited = p.saved.iter().position(|s| s.id.starts_with("mouse-"));
         assert_eq!(
