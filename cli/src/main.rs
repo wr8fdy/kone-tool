@@ -436,7 +436,7 @@ fn write_macro(profile: u8, slot: u8, file: &Path, dry_run: bool, check: bool) -
         println!("Verified: {place} holds exactly this macro.");
         return Ok(());
     }
-    let mut on_mouse = OnMouse::open(OnMouse::default_dir(hid::Model::Air)?);
+    let mut on_mouse = OnMouse::of(hid::Model::Air)?;
     if on_mouse.replace(profile, slot, &Backups::new(Backups::default_dir()?))? {
         println!("The macro that was there is backed up; the settings window can restore it.");
     }

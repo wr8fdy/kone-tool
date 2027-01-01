@@ -90,10 +90,10 @@ impl Page {
         self.status = match self.save(b) {
             Err(e) => format!("Nothing was saved: {e:#}"),
             Ok(()) if self.model == Model::Ultra => {
-                let mut status = "Saved all profiles and their names.".to_string();
+                let mut status = "Saved all profiles, their macros and their names.".to_string();
                 if !missing.is_empty() {
                     status += &format!(
-                        " The macros on {} can't be read from this mouse yet.",
+                        " The mouse has no macro for {}.",
                         places(self.model, &missing)
                     );
                 }
@@ -175,6 +175,7 @@ fn explain(model: Model, plan: &Restore, names: &Names) -> String {
     body += " What the mouse holds now is backed up first.";
     match plan.macros {
         0 => {}
+        n if model == Model::Ultra => body += &format!("\n\n{} on it, too.", macros(n)),
         1 => body += "\n\nOne macro is written, which can take 15 seconds.",
         n => body += &format!("\n\n{n} macros are written, each can take 15 seconds."),
     }

@@ -22,6 +22,7 @@ use crate::timers::{MacroFile, Play, Random, Step, Timer, timers_from_text};
 pub const TARGETS: [u8; 18] = [
     9, 10, 5, 6, 7, 8, 11, 12, 2, 24, 25, 20, 21, 22, 23, 26, 27, 17,
 ];
+const ULTRA_TARGETS: [u8; 10] = [7, 8, 5, 6, 2, 16, 17, 14, 15, 11];
 const MAX_BACKUPS: usize = 40;
 
 /// The parts of the page. They are apart because a macro on the mouse and its
@@ -285,6 +286,7 @@ pub struct Script {
 }
 
 pub struct Page {
+    pub model: Model,
     pub place: Place,
     /// Slot of the button shown in `Place::Mouse`.
     pub live: u8,
@@ -325,7 +327,7 @@ impl Page {
             }
             Err(e) => status = format!("The macro library can't be used: {e:#}"),
         }
-        let on_mouse = OnMouse::default_dir(Model::Air).ok().map(OnMouse::open);
+        let on_mouse = OnMouse::of(Model::Air).ok();
         Self::new(library, on_mouse, backups.ok(), status)
     }
 
@@ -336,6 +338,7 @@ impl Page {
         status: String,
     ) -> Self {
         Self {
+            model: Model::Air,
             place: Place::Mouse,
             live: TARGETS[0],
             backups,
@@ -359,9 +362,48 @@ impl Page {
 
     /// Another mouse holds other macros; the library is for all of them.
     pub fn show_mouse(&mut self, model: Model) {
-        self.on_mouse = OnMouse::default_dir(model).ok().map(OnMouse::open);
+        self.model = model;
+        self.on_mouse = OnMouse::of(model).ok();
+        self.target = 0;
+        self.live = self.targets()[0];
         self.written = None;
         self.question = None;
+    }
+
+    /// Buttons that may hold a macro.
+    pub fn targets(&self) -> &'static [u8] {
+        match self.model {
+            Model::Air => &TARGETS,
+            Model::Ultra => &ULTRA_TARGETS,
+        }
+    }
+
+    /// The Ultra runs every macro once per press, whatever the file says. That
+    /// stays as it is, for the Air.
+    fn fit(&self, mut m: Macro) -> Macro {
+        if self.model == Model::Ultra {
+            m.playback = Play::Once.playback();
+        }
+        m
+    }
+
+    /// What the mouse says a button's slot holds.
+    pub fn seen(&mut self, profile: u8, slot: u8, data: Option<&[u8]>) {
+        let Some(on_mouse) = &mut self.on_mouse else {
+            return;
+        };
+        if on_mouse.get(profile, slot) == data {
+            return;
+        }
+        let mut keep = || {
+            if let Some(backups) = &self.backups {
+                on_mouse.replace(profile, slot, backups)?;
+            }
+            data.map_or(Ok(()), |data| on_mouse.set(data))
+        };
+        if let Err(e) = keep() {
+            self.status = format!("Failed to keep a macro of the mouse: {e:#}");
+        }
     }
 
     /// What a button does, with the name of its macro where it is known.
@@ -378,7 +420,7 @@ impl Page {
     /// Preselects the button that was selected on the buttons page.
     pub fn aim(&mut self, slot: u8) {
         self.live = slot;
-        if let Some(i) = TARGETS.iter().position(|&t| t == slot) {
+        if let Some(i) = self.targets().iter().position(|&t| t == slot) {
             self.target = i;
         }
     }
@@ -493,15 +535,19 @@ impl Page {
         if let Some(error) = self.text_error() {
             bail!("{error}");
         }
-        match self.draft() {
+        let m = match self.draft() {
             Some(draft) if self.unsaved() => draft.file()?.build(),
             _ => self.content().context("no macro selected")?.build(),
-        }
+        };
+        m.map(|m| self.fit(m))
     }
 
     /// Macros read from a mouse don't say how their button ran them. Swarm's
     /// looping ones were all started and stopped by a press.
     pub fn play(&self) -> Play {
+        if self.model == Model::Ultra {
+            return Play::Once;
+        }
         match (self.draft(), self.build()) {
             (Some(draft), _) => draft.play,
             (None, Ok(m)) if m.playback != Playback::WhilePressed => Play::Once,
@@ -548,7 +594,7 @@ impl Page {
     fn restore(&mut self, index: usize) -> Result<()> {
         let saved = self.saved.get(index).context("no such backup")?.clone();
         let library = self.library.as_mut().context("no macro library")?;
-        let name = saved.content.name();
+        let (name, origin) = (saved.content.name(), saved.origin());
         if let Some(i) = library.entries.iter().position(|e| e.id() == saved.id) {
             let draft = Draft::new(&saved.content.file()?);
             self.picked = i;
@@ -561,7 +607,7 @@ impl Page {
         } else {
             self.picked = match saved.content {
                 Content::File(file) => library.add(file)?,
-                Content::Record(data) => library.add_record(&data)?,
+                Content::Record(data) => library.add_record(origin, &data)?,
             };
             self.status = format!("Restored \"{name}\" on this PC.");
         }
@@ -590,9 +636,9 @@ impl Page {
         let library = self.library.as_mut().context("no macro library")?;
         self.picked = match copy {
             Some((i, _)) => i,
-            None => library.add_record(&data)?,
+            None => library.add_record(self.model, &data)?,
         };
-        if let Some(i) = TARGETS.iter().position(|&t| t == self.live) {
+        if let Some(i) = self.targets().iter().position(|&t| t == self.live) {
             self.target = i;
         }
         self.place = Place::Pc;
@@ -602,7 +648,16 @@ impl Page {
     /// The entry with the same macro and true, or one with its name and false.
     pub fn pc_copy(&self, data: &[u8]) -> Option<(usize, bool)> {
         let library = self.library.as_ref()?;
-        if let Some(i) = library.find(data) {
+        let once = |m: Macro| self.fit(m).encode(0, 0).ok();
+        let same = || {
+            let wanted = once(Macro::decode(data).ok()?)?;
+            library.entries.iter().position(|e| {
+                let held = e.content.build().ok().and_then(once);
+                held.is_some_and(|h| library::body(&h) == library::body(&wanted))
+            })
+        };
+        let ultra = self.model == Model::Ultra;
+        if let Some(i) = library.find(data).or_else(|| ultra.then(same)?) {
             return Some((i, true));
         }
         let name = Macro::decode(data).ok()?.name;
@@ -641,11 +696,26 @@ impl Page {
             .map(|n| format!("New macro {n}"))
             .find(|n| library.entries.iter().all(|e| e.content.name() != *n))
             .context("no free name")?;
-        let timer = Timer {
-            key: "1".into(),
-            every_ms: 1000,
+        let file = if self.model == Model::Ultra {
+            let step = |down, after_ms| Step {
+                key: "1".into(),
+                down,
+                after_ms,
+            };
+            MacroFile {
+                name,
+                play: Play::Once,
+                events: vec![step(true, 100), step(false, 50)],
+                ..MacroFile::default()
+            }
+        } else {
+            let timer = Timer {
+                key: "1".into(),
+                every_ms: 1000,
+            };
+            MacroFile::with_timers(&name, vec![timer])
         };
-        self.picked = library.add(MacroFile::with_timers(&name, vec![timer]))?;
+        self.picked = library.add(file)?;
         Ok(())
     }
 
@@ -664,10 +734,10 @@ impl Page {
         let play = self.play();
         let data = self
             .build()?
-            .encode(profile, TARGETS[self.target])
+            .encode(profile, self.targets()[self.target])
             .map_err(anyhow::Error::msg)?;
         self.save()?;
-        let slot = TARGETS[self.target];
+        let slot = self.targets()[self.target];
         if let Some(on_mouse) = &mut self.on_mouse {
             let backups = self.backups.as_ref().context("no place for backups")?;
             on_mouse.replace(profile, slot, backups)?;
@@ -706,7 +776,11 @@ impl Page {
             if let Some(on_mouse) = &mut self.on_mouse {
                 let _ = on_mouse.set(data);
             }
-            let place = place(data[3], data[4]);
+            let place = place(self.model, data[3], data[4]);
+            if self.model == Model::Ultra {
+                self.status = format!("Written and checked. Press {place} to run it.");
+                return;
+            }
             let run = match play {
                 Play::Toggle => format!("Press {place} to start it and again to stop it"),
                 Play::Hold => format!("Hold {place} for a moment"),
@@ -720,7 +794,7 @@ impl Page {
         let Some((data, _)) = &self.written else {
             return;
         };
-        let place = place(data[3], data[4]);
+        let place = place(self.model, data[3], data[4]);
         self.status = if same {
             format!("Checked: {place} holds exactly this macro.")
         } else {
@@ -736,7 +810,7 @@ impl Page {
 
     fn keep(&mut self, data: &[u8]) -> Result<String> {
         let library = self.library.as_mut().context("no macro library")?;
-        self.picked = library.add_record(data)?;
+        self.picked = library.add_record(self.model, data)?;
         let (profile, slot) = library::place(data).context("it belongs to no button")?;
         if let Some(on_mouse) = &mut self.on_mouse {
             on_mouse.set(data)?;
@@ -745,7 +819,7 @@ impl Page {
         self.live = slot;
         Ok(format!(
             "Saved \"{name}\" from {} on this PC.",
-            place(profile, slot)
+            place(self.model, profile, slot)
         ))
     }
 
@@ -902,7 +976,11 @@ impl Page {
             Message::Target(i) => self.target = i,
             Message::Write => {
                 let table = table.context("the mouse's buttons aren't read yet")?;
-                if macro_trigger(table, TARGETS[self.target]).is_some() {
+                let slot = self.targets()[self.target];
+                // The Ultra tells if there is nothing to replace.
+                let none = self.model == Model::Ultra
+                    && self.held().is_some_and(|h| h.get(profile, slot).is_none());
+                if macro_trigger(table, slot).is_some() && !none {
                     self.question = Some(Question::Replace);
                 } else {
                     return self.write(profile).map(Some);
@@ -947,11 +1025,11 @@ impl Page {
             Question::Replace => (
                 format!(
                     "Replace the macro on {}?",
-                    place(profile, TARGETS[self.target])
+                    place(self.model, profile, self.targets()[self.target])
                 ),
                 self.on_mouse
                     .as_ref()
-                    .and_then(|m| m.name(profile, TARGETS[self.target]))
+                    .and_then(|m| m.name(profile, self.targets()[self.target]))
                     .map_or_else(
                         || {
                             "It isn't saved on this PC, and the mouse can't give it back. To keep it, cancel, start it on the mouse and press Save from mouse.".to_string()
@@ -982,7 +1060,7 @@ mod tests {
         let backups = Backups::new(dir.join("backups"));
         Page::new(
             Some(Library::open(dir.join("macros"), backups.clone()).unwrap()),
-            Some(OnMouse::open(dir.join("on-mouse"))),
+            Some(OnMouse::open(Model::Air, dir.join("on-mouse"))),
             Some(backups),
             String::new(),
         )
@@ -1117,7 +1195,7 @@ mod tests {
         assert_eq!(p.pc_copy(&data), Some((0, false)), "same name, other keys");
 
         send(&mut p, Message::Place(Place::Backups));
-        let slot = library::slot_id(4, TARGETS[1]);
+        let slot = library::slot_id(Model::Air, 4, TARGETS[1]);
         let on_mouse = p.saved.iter().position(|s| s.id == slot).unwrap();
         let edited = p.saved.iter().position(|s| s.id.starts_with("mouse-"));
         assert_eq!(
@@ -1219,5 +1297,55 @@ mod tests {
             draft.file().unwrap().build().unwrap(),
             file.build().unwrap()
         );
+    }
+
+    #[test]
+    fn the_ultra_runs_macros_of_the_pc_once() {
+        let dir = std::env::temp_dir().join(format!("kone-ultra-macros-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backups = Backups::new(dir.join("backups"));
+        let mut library = Library::open(dir.join("macros"), backups.clone()).unwrap();
+        let timer = Timer {
+            key: "1".into(),
+            every_ms: 100,
+        };
+        library
+            .add(MacroFile::with_timers("loop", vec![timer]))
+            .unwrap();
+        let held = OnMouse::open(Model::Ultra, dir.join("held"));
+        let mut page = Page::new(Some(library), Some(held), Some(backups), String::new());
+        page.model = Model::Ultra;
+        let table = vec![0; crate::ultra::BUTTONS_LEN];
+        page.update(Message::Target(1), 4, Some(&table));
+        let asked = page.update(Message::Write, 4, Some(&table));
+        let Some(Request::Write { data, button }) = asked else {
+            panic!("{}", page.status)
+        };
+        assert_eq!((button, &data[3..5]), (actions::MACRO_ONCE, &[4, 8][..]));
+        let m = Macro::decode(&data).unwrap();
+        assert_eq!(m.playback, Playback::Repeat(1));
+        assert_eq!(page.draft().unwrap().play, Play::Toggle, "kept for the Air");
+        page.written();
+        assert!(page.status.contains("Rear top in profile 5"));
+        assert_eq!(page.pc_copy(&data), Some((0, true)));
+
+        // The mouse tells that another program wrote one, and then none.
+        let mut other = data.clone();
+        other[45] = b'x';
+        crate::protocol::set_checksum(&mut other);
+        page.seen(4, 8, Some(&other));
+        assert_eq!(page.held().unwrap().name(4, 8).unwrap(), "xoop");
+        page.seen(4, 8, None);
+        assert_eq!(page.held().unwrap().name(4, 8), None);
+        page.update(Message::Place(Place::Backups), 4, None);
+        let names: Vec<_> = page.saved.iter().map(|s| s.content.name()).collect();
+        assert_eq!(names, ["xoop", "loop"]);
+        let place = library::slot_of(&page.saved[0].id);
+        assert_eq!(place, Some((Model::Ultra, 4, 8)));
+
+        page.update(Message::New, 4, None);
+        assert_eq!(page.draft().unwrap().kind, Kind::Steps);
+        assert!(page.build().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

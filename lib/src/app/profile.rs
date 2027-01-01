@@ -114,6 +114,7 @@ fn explain(model: Model, plan: &Plan, to: &str) -> String {
     };
     match plan.macros.len() {
         0 => {}
+        _ if model == Model::Ultra => {}
         1 => body += "\n\nOne macro is written too, which can take 15 seconds.",
         n => body += &format!("\n\n{n} macros are written too, each can take 15 seconds."),
     }

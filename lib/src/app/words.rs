@@ -1,6 +1,7 @@
 //! Short texts that several pages use.
 
 use crate::decode;
+use crate::hid::Model;
 
 pub fn ago(seconds: u64) -> String {
     let (n, unit) = match seconds {
@@ -14,8 +15,9 @@ pub fn ago(seconds: u64) -> String {
 }
 
 /// Such as "Thumb T4 in profile 2".
-pub fn place(profile: u8, slot: u8) -> String {
-    format!("{} in profile {}", decode::slot_name(slot), profile + 1)
+pub fn place(model: Model, profile: u8, slot: u8) -> String {
+    let name = decode::slot_name_on(model, slot);
+    format!("{name} in profile {}", profile + 1)
 }
 
 pub fn time(ms: f64) -> String {

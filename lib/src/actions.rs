@@ -132,13 +132,16 @@ impl Group {
             })
     }
 
-    /// What is offered for this mouse. It isn't known yet how the Ultra's macros
-    /// work. Its relative, the Kain 120, only tells the PC about most media
-    /// keys and presses none of them.
+    /// What is offered for this mouse. The Ultra runs macros only once per press.
+    /// Its relative, the Kain 120, only tells the PC about most media keys and
+    /// presses none of them.
     pub fn choices_for(self, model: Model) -> Vec<Record> {
         let mut choices = self.choices();
         if model == Model::Ultra {
-            choices.retain(|r| !matches!(r, [.., 0x07] | [.., 0x01..=0x06, 0x03]));
+            if self == Self::Macro {
+                return vec![MACRO_ONCE];
+            }
+            choices.retain(|r| !matches!(r, [_, _, 0x01..=0x06, 0x03]));
         }
         choices
     }
@@ -244,7 +247,7 @@ mod tests {
 
     #[test]
     fn offers_the_ultra_only_what_should_work() {
-        assert!(Group::Macro.choices_for(Model::Ultra).is_empty());
+        assert_eq!(Group::Macro.choices_for(Model::Ultra), [MACRO_ONCE]);
         let media = Group::Media.choices_for(Model::Ultra);
         let names: Vec<_> = media.into_iter().map(describe).collect();
         assert_eq!(names, ["Volume up", "Volume down"]);

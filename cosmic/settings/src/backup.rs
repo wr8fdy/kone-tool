@@ -29,7 +29,7 @@ pub fn view<'a>(
     let about = text::body(if air {
         "Saves all five profiles with their buttons, sensor and lights, the lift-off distance, your profile names, and the macros this PC knows. It takes about 12 seconds."
     } else {
-        "Saves all five profiles with their buttons, sensor and lights, and your profile names. Macros can't be read from this mouse yet."
+        "Saves all five profiles with their buttons, macros, sensor and lights, and your profile names."
     });
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -43,10 +43,7 @@ pub fn view<'a>(
             0 => String::new(),
             n => format!(", {n} missing"),
         };
-        let content = match (air, missing.as_str()) {
-            (false, "") => "All profiles".into(),
-            _ => format!("{}{missing}", macros(b.macros.len())),
-        };
+        let content = format!("{}{missing}", macros(b.macros.len()));
         let restore = (idle && blocked.is_none()).then_some(Message::Restore(i));
         rows.push(
             widget::row::with_children(vec![

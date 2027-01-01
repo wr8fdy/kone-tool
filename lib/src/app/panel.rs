@@ -166,6 +166,7 @@ impl Panel {
             | Update::MacroWritten
             | Update::MacroChecked(_)
             | Update::MacroRead(_)
+            | Update::Macro(..)
             | Update::Dock(_)
             | Update::DockWritten(_)
             | Update::DockFailed(_)

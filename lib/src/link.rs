@@ -9,9 +9,10 @@ use anyhow::{Context, Result, ensure};
 
 use crate::actions::{Record, has_left_click};
 use crate::backup;
-use crate::decode::{Macro, record};
+use crate::decode::{Macro, macro_trigger, record};
 use crate::dock::{self, Lights};
 use crate::hid::{self, DeviceInfo, Event, Events, HidRaw, HidReports, Model};
+use crate::library;
 use crate::notice;
 use crate::protocol::{Asleep, Direct, Mouse, with_button};
 use crate::settings;
@@ -57,7 +58,8 @@ pub enum Command {
         data: Vec<u8>,
         button: Record,
     },
-    /// Reads the macro that was started last; the mouse gives no other.
+    /// Reads the macro that was started last; the Air gives no other. The Ultra
+    /// sends `Update::Macro` without being asked.
     ReadMacro,
     /// Compares the last started macro with this one.
     CheckMacro(Vec<u8>),
@@ -126,6 +128,9 @@ pub enum Update {
     MacroWritten,
     MacroChecked(bool),
     MacroRead(Vec<u8>),
+    /// What the slot of this profile and button holds. Comes before the button
+    /// table, for each button that runs a macro, if the mouse can tell.
+    Macro(u8, u8, Option<Vec<u8>>),
     /// The mouse is there, but the last request failed.
     Failed(String),
     /// Only the receiver answers. Sent when nothing was asked of the mouse;
@@ -344,6 +349,9 @@ fn run_ultra(
         Command::Switch(profile) => ultra::set_profile(mouse, profile)?,
         Command::Read(block, profile) => {
             let data = ultra::block(mouse, kind(block)?, profile)?;
+            if block == Block::Buttons {
+                send_macros(mouse, profile, &data, send);
+            }
             return Ok(Update::Data(block, profile, data));
         }
         Command::Write {
@@ -365,11 +373,39 @@ fn run_ultra(
             };
             save(&format!("ultra-{kind:?}").to_lowercase(), profile, &now)?;
             ultra::write(mouse, kind, profile, &new)?;
+            if block == Block::Buttons {
+                send_macros(mouse, profile, &new, send);
+            }
             return Ok(Update::Written(block, profile, new));
         }
-        Command::WriteMacro { .. } | Command::ReadMacro | Command::CheckMacro(_) => {
-            anyhow::bail!("macros aren't supported for this mouse yet")
+        Command::WriteMacro { data, button } => {
+            let (profile, slot) = library::place(&data).context("not a macro")?;
+            let old = ultra::block(mouse, ultra::Block::Buttons, profile)?;
+            let held = ultra::read_macro(mouse, profile, slot)?;
+            let new = with_button(&old, slot, button);
+            ensure!(
+                has_left_click(&new),
+                "that button is the only left click of profile {}",
+                profile + 1
+            );
+            if let Some(held) = held.filter(|held| *held != data) {
+                save(&format!("ultra-macro{slot}"), profile, &held)?;
+            }
+            ultra::write_macro(mouse, &data)?;
+            if new != old {
+                save("ultra-buttons", profile, &old)?;
+                ultra::write(mouse, ultra::Block::Buttons, profile, &new)
+                    .context("the macro is written, but its button wasn't changed")?;
+                send(Update::Data(Block::Buttons, profile, new));
+            }
+            return Ok(Update::MacroWritten);
         }
+        Command::CheckMacro(data) => {
+            let (profile, slot) = library::place(&data).context("not a macro")?;
+            let held = ultra::read_macro(mouse, profile, slot)?;
+            return Ok(Update::MacroChecked(held == Some(data)));
+        }
+        Command::ReadMacro => anyhow::bail!("this mouse shows its macros by itself"),
         Command::ReadDock | Command::WriteDock { .. } => unreachable!("see `work`"),
     }
     let (profile, enabled) = ultra::active_profile(mouse)?;
@@ -378,6 +414,20 @@ fn run_ultra(
         enabled,
         battery: None,
     }))
+}
+
+/// Without the ones that can't be read: they only cost a name.
+fn send_macros(
+    mouse: &mut impl dock::Transport,
+    profile: u8,
+    table: &[u8],
+    send: &impl Fn(Update) -> bool,
+) {
+    for slot in (0..2 * Model::Ultra.inputs()).filter(|&s| macro_trigger(table, s).is_some()) {
+        if let Ok(held) = ultra::read_macro(mouse, profile, slot) {
+            send(Update::Macro(profile, slot, held));
+        }
+    }
 }
 
 fn changed_meanwhile(profile: u8) -> String {
@@ -650,6 +700,100 @@ mod tests {
         };
         let failed = run_ultra(&mut mouse, command, &|_| true, |_, _, _| Ok(()));
         assert!(failed.is_err() && mouse.0 == now);
+    }
+
+    /// Holds the buttons of profile 3 and one macro.
+    struct WithMacro(Vec<u8>, Vec<u8>);
+
+    impl dock::Transport for WithMacro {
+        fn get(&mut self, report: u8, _: usize) -> Result<Vec<u8>> {
+            Ok(match report {
+                4 => vec![4, 1, 0, 0],
+                7 => self.0.clone(),
+                _ => self.1.clone(),
+            })
+        }
+
+        fn set(&mut self, data: &[u8]) -> Result<()> {
+            match data[0] {
+                7 => self.0 = data.to_vec(),
+                8 => self.1 = data.to_vec(),
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn wait(&mut self, _: Duration) {}
+    }
+
+    #[test]
+    fn puts_a_macro_on_the_ultra_and_tells_what_it_holds() {
+        use crate::actions::MACRO_ONCE;
+        use crate::protocol::MACRO_LEN;
+        let mut table = vec![0; ultra::BUTTONS_LEN];
+        table[..3].copy_from_slice(&[7, 77, 2]);
+        let table = with_button(&table, 0, [0, 0, 1, 1]);
+        let file = crate::timers::MacroFile::with_timers("a", vec![]);
+        assert!(file.build().is_err(), "without keys");
+        let timer = crate::timers::Timer {
+            key: "1".into(),
+            every_ms: 100,
+        };
+        let file = crate::timers::MacroFile::with_timers("a", vec![timer]);
+        let data = file.build().unwrap().encode(2, 8).unwrap();
+        let mut mouse = WithMacro(table.clone(), vec![0xff; MACRO_LEN]);
+        let saved = std::cell::RefCell::new(Vec::new());
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut run = |command| {
+            let send = |u| {
+                sent.borrow_mut().push(u);
+                true
+            };
+            run_ultra(&mut mouse, command, &send, |what, _, _| {
+                saved.borrow_mut().push(what.to_owned());
+                Ok(())
+            })
+        };
+        let write = |data: &[u8], button| Command::WriteMacro {
+            data: data.to_vec(),
+            button,
+        };
+        let done = run(write(&data, MACRO_ONCE)).unwrap();
+        assert!(matches!(done, Update::MacroWritten));
+        assert_eq!(saved.take(), ["ultra-buttons"], "there was no macro before");
+        let [Update::Data(Block::Buttons, 2, new)] = &sent.take()[..] else {
+            panic!("no buttons")
+        };
+        assert_eq!(*new, with_button(&table, 8, MACRO_ONCE));
+        // The same button with another macro.
+        let other = crate::timers::MacroFile {
+            name: "b".into(),
+            ..file
+        };
+        let other = other.build().unwrap().encode(2, 8).unwrap();
+        run(write(&other, MACRO_ONCE)).unwrap();
+        assert_eq!(saved.take(), ["ultra-macro8"]);
+
+        run(Command::Read(Block::Buttons, 2)).unwrap();
+        let [Update::Macro(2, 8, Some(held))] = &sent.take()[..] else {
+            panic!("no macro")
+        };
+        assert_eq!(*held, other);
+        let checked = run(Command::CheckMacro(data)).unwrap();
+        assert!(matches!(checked, Update::MacroChecked(false)));
+        // Nothing is written if it would take the only left click.
+        let mut left = other.clone();
+        left[4] = 0;
+        crate::protocol::set_checksum(&mut left);
+        mouse.1 = left.clone();
+        let failed = run_ultra(
+            &mut mouse,
+            write(&left, MACRO_ONCE),
+            &|_| true,
+            |_, _, _| Ok(()),
+        );
+        assert!(failed.is_err());
+        assert_eq!(mouse.0, with_button(&table, 8, MACRO_ONCE));
     }
 
     #[test]

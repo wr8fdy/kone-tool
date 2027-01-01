@@ -57,6 +57,18 @@ impl Entry {
         let stem = self.path.file_stem().unwrap_or_default();
         stem.to_string_lossy().into_owned()
     }
+
+    /// The mouse it was read from, if it was.
+    pub fn origin(&self) -> Model {
+        origin(&self.id())
+    }
+}
+
+impl Saved {
+    /// The mouse it was on, if it was.
+    pub fn origin(&self) -> Model {
+        origin(&self.id)
+    }
 }
 
 /// A macro as it was before a change.
@@ -136,16 +148,33 @@ impl Backups {
     }
 }
 
-/// The profile and slot, if `slot_id` made this.
-pub fn slot_of(id: &str) -> Option<(u8, u8)> {
-    (0..PROFILES)
-        .flat_map(|p| (0..SLOTS).map(move |s| (p, s)))
-        .find(|&(p, s)| slot_id(p, s) == id)
+/// The mouse, profile and slot, if `slot_id` made this.
+pub fn slot_of(id: &str) -> Option<(Model, u8, u8)> {
+    Model::ALL
+        .into_iter()
+        .flat_map(|m| (0..PROFILES).flat_map(move |p| (0..2 * m.inputs()).map(move |s| (m, p, s))))
+        .find(|&(m, p, s)| slot_id(m, p, s) == id)
+}
+
+/// Starts the ids of what was on the Ultra. Those of the Air have no such mark.
+const ULTRA: &str = "ultra-";
+
+/// The mouse that a macro with this id was read from.
+fn origin(id: &str) -> Model {
+    if id.starts_with(ULTRA) {
+        Model::Ultra
+    } else {
+        Model::Air
+    }
 }
 
 /// Names a button in `Saved::id`.
-pub fn slot_id(profile: u8, slot: u8) -> String {
-    format!("profile{}-slot{slot}", profile + 1)
+pub fn slot_id(model: Model, profile: u8, slot: u8) -> String {
+    let mark = match model {
+        Model::Air => "",
+        Model::Ultra => ULTRA,
+    };
+    format!("{mark}profile{}-slot{slot}", profile + 1)
 }
 
 pub struct Library {
@@ -214,14 +243,17 @@ impl Library {
 
     /// Keeps a record read from a mouse. Returns its position, also if it was
     /// there already.
-    pub fn add_record(&mut self, data: &[u8]) -> Result<usize> {
+    pub fn add_record(&mut self, model: Model, data: &[u8]) -> Result<usize> {
         if let Some(i) = self.find(data) {
             return Ok(i);
         }
         check(data)?;
         fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
-        let path = self.free_path("mouse", "bin")?;
+        let path = match model {
+            Model::Air => self.free_path("mouse", "bin")?,
+            Model::Ultra => self.free_path("ultra-mouse", "bin")?,
+        };
         backup::write_private(&path, data)?;
         self.entries.push(Entry {
             path,
@@ -290,7 +322,7 @@ impl Library {
 }
 
 /// A record without its place and its checksum.
-fn body(record: &[u8]) -> Option<&[u8]> {
+pub fn body(record: &[u8]) -> Option<&[u8]> {
     record.get(5..MACRO_LEN - 2)
 }
 
@@ -309,6 +341,7 @@ fn check(data: &[u8]) -> Result<()> {
 /// The records last seen in each button's slot. The mouse doesn't tell, so this
 /// is wrong if another program wrote a macro since.
 pub struct OnMouse {
+    model: Model,
     dir: PathBuf,
     records: BTreeMap<(u8, u8), Vec<u8>>,
 }
@@ -321,15 +354,23 @@ impl OnMouse {
         }))
     }
 
+    pub fn of(model: Model) -> Result<Self> {
+        Ok(Self::open(model, Self::default_dir(model)?))
+    }
+
     /// Files that can't be used are ignored: they only cost a name.
-    pub fn open(dir: PathBuf) -> Self {
+    pub fn open(model: Model, dir: PathBuf) -> Self {
         let files = fs::read_dir(&dir).into_iter().flatten().flatten();
         let records = files
             .filter_map(|f| fs::read(f.path()).ok())
             .filter(|data| check(data).is_ok())
             .filter_map(|data| Some((place(&data)?, data)))
             .collect();
-        Self { dir, records }
+        Self {
+            model,
+            dir,
+            records,
+        }
     }
 
     pub fn get(&self, profile: u8, slot: u8) -> Option<&[u8]> {
@@ -362,7 +403,7 @@ impl OnMouse {
     pub fn replace(&mut self, profile: u8, slot: u8, backups: &Backups) -> Result<bool> {
         let known = self.get(profile, slot);
         if let Some(data) = known {
-            backups.keep(&slot_id(profile, slot), "bin", data)?;
+            backups.keep(&slot_id(self.model, profile, slot), "bin", data)?;
         }
         let known = known.is_some();
         self.forget(profile, slot)?;
@@ -378,7 +419,8 @@ impl OnMouse {
     }
 
     fn file(&self, profile: u8, slot: u8) -> PathBuf {
-        self.dir.join(format!("{}.bin", slot_id(profile, slot)))
+        let name = slot_id(Model::Air, profile, slot);
+        self.dir.join(format!("{name}.bin"))
     }
 }
 
@@ -410,12 +452,12 @@ mod tests {
         };
         let file = MacroFile::with_timers("x", vec![timer]);
         let record = file.build().unwrap().encode(1, 9).unwrap();
-        let mut held = OnMouse::open(dir.join("held"));
+        let mut held = OnMouse::open(Model::Air, dir.join("held"));
         held.set(&record).unwrap();
         held.set(&record).unwrap();
         assert!(held.set(&record[1..]).is_err());
 
-        let mut held = OnMouse::open(dir.join("held"));
+        let mut held = OnMouse::open(Model::Air, dir.join("held"));
         assert_eq!(held.name(1, 9).as_deref(), Some("x"));
         assert_eq!(held.name(1, 10), None);
         let backups = Backups::new(dir.join("backups"));
@@ -424,16 +466,20 @@ mod tests {
         let saved = backups.list().unwrap();
         assert_eq!((saved.len(), saved[0].id.as_str()), (1, "profile2-slot9"));
         assert_eq!(saved[0].content, Content::Record(record.clone()));
-        assert_eq!(OnMouse::open(dir.join("held")).name(1, 9), None);
+        assert_eq!(OnMouse::open(Model::Air, dir.join("held")).name(1, 9), None);
 
         let mut library = Library::open(dir.join("library"), backups).unwrap();
         assert_eq!(library.find(&record), None);
-        assert_eq!(library.add_record(&record).unwrap(), 0);
+        assert_eq!(library.add_record(Model::Air, &record).unwrap(), 0);
         let elsewhere = file.build().unwrap().encode(3, 10).unwrap();
-        assert_eq!(library.add_record(&elsewhere).unwrap(), 0);
+        assert_eq!(library.add_record(Model::Air, &elsewhere).unwrap(), 0);
         library.delete(0).unwrap();
         library.add(file).unwrap();
-        assert_eq!(library.add_record(&record).unwrap(), 0, "same macro");
+        assert_eq!(
+            library.add_record(Model::Air, &record).unwrap(),
+            0,
+            "same macro"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

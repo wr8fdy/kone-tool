@@ -291,7 +291,6 @@ impl cosmic::Application for App {
         let content = match self.session.page {
             Page::Profile => match self.session.state {
                 Some(state) => profile::view(
-                    self.model,
                     &self.session.profile,
                     state.profile,
                     state.enabled,
@@ -506,7 +505,10 @@ impl App {
         }
         if self.session.group == Group::Macro {
             list = list.push(text::body(
-                "Runs the macro stored for this button. The macros page puts another macro on it, also one that runs once per press.",
+                match self.model {
+                    Model::Air => "Runs the macro stored for this button. The macros page puts another macro on it, also one that runs once per press.",
+                    Model::Ultra => "Runs the macro stored for this button once per press. The macros page puts another macro on it.",
+                },
             ));
             list = list
                 .push(widget::button::standard("Open macros").on_press(Do(M::Page(Page::Macros))));
@@ -668,7 +670,7 @@ mod tests {
         let mut app = app();
         send(&mut app, Message::PickLight(Some(5)));
         assert_eq!(app.nav.iter().count(), PAGES.len());
-        for (model, pages) in [(Model::Ultra, 5), (Model::Air, PAGES.len())] {
+        for (model, pages) in [(Model::Ultra, 6), (Model::Air, PAGES.len())] {
             let commands = link::Commands::new(model).0;
             send(&mut app, Do(M::Mouse(Update::Started(commands))));
             send(&mut app, Do(M::Mouse(Update::Connected(Model::ALL.into()))));

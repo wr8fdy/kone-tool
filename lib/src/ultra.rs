@@ -3,7 +3,8 @@
 //! Every kind of data is a feature report. Settings and buttons exist once per
 //! profile, and report 4 selects which one is read next. Selecting changes
 //! nothing that is stored. Besides that, this module can only switch the profile
-//! and send a whole record of settings or buttons, which names its profile.
+//! and send a whole record of settings, of buttons, or of one button's macro.
+//! Each of them names its own place.
 //! Protocol notes: docs/protocol/kain.md in github.com/crt0512/rockcat-swarm,
 //! about the Kain 120, and the Pure Ultra driver in
 //! github.com/eruption-project/eruption.
@@ -14,13 +15,15 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::actions::has_left_click;
 use crate::dock::Transport;
-use crate::protocol::{PROFILES, checksum_ok};
+use crate::hid::Model;
+use crate::protocol::{MACRO_LEN, PROFILES, checksum_ok};
 
 pub const SETTINGS_LEN: usize = 63;
 pub const BUTTONS_LEN: usize = 77;
 
 const CONTROL: u8 = 4;
 const CONTROL_LEN: usize = 4;
+const MACRO: u8 = 8;
 const BUSY: u8 = 3;
 const REJECTED: u8 = 2;
 const DELAY: Duration = Duration::from_millis(50);
@@ -141,6 +144,65 @@ fn try_write(mouse: &mut impl Transport, what: Block, profile: u8, data: &[u8]) 
         "the mouse returned different data than was written"
     );
     Ok(())
+}
+
+/// The macro stored for a button, whether or not the button runs it.
+pub fn read_macro(mouse: &mut impl Transport, profile: u8, slot: u8) -> Result<Option<Vec<u8>>> {
+    ensure!(
+        profile < PROFILES && slot < 2 * Model::Ultra.inputs(),
+        "there is no button {slot} in profile {profile}"
+    );
+    mouse.set(&[CONTROL, profile, slot, 0])?;
+    wait_ready(mouse).context("selecting the macro")?;
+    let data = mouse.get(MACRO, MACRO_LEN)?;
+    if data.len() == MACRO_LEN && data.iter().all(|b| *b == 0xff) {
+        return Ok(None);
+    }
+    ensure!(
+        macro_place(&data)? == (profile, slot),
+        "the mouse returned the macro of another button"
+    );
+    Ok(Some(data))
+}
+
+/// The profile and the button that a valid record belongs to.
+fn macro_place(data: &[u8]) -> Result<(u8, u8)> {
+    ensure!(
+        data.len() == MACRO_LEN && data[..3] == [MACRO, 0x13, 0x04] && checksum_ok(data),
+        "not a macro"
+    );
+    Ok((data[3], data[4]))
+}
+
+/// Writes a macro to the place it names and reads it back. If anything goes
+/// wrong, the previous one is written again. There is no way to empty a slot.
+pub fn write_macro(mouse: &mut impl Transport, new: &[u8]) -> Result<()> {
+    let (profile, slot) = macro_place(new)?;
+    let before = read_macro(mouse, profile, slot)?;
+    if before.as_deref() == Some(new) {
+        return Ok(());
+    }
+    let mut attempt = |data: &[u8]| {
+        mouse.set(data)?;
+        wait_ready(mouse).context("writing the macro")?;
+        ensure!(
+            read_macro(mouse, profile, slot)?.as_deref() == Some(data),
+            "the mouse returned a different macro than was written"
+        );
+        Ok(())
+    };
+    let Err(error) = attempt(new) else {
+        return Ok(());
+    };
+    let Some(before) = before else {
+        return Err(error);
+    };
+    for _ in 0..ATTEMPTS {
+        if attempt(&before).is_ok() {
+            return Err(error.context("write failed; the previous macro was restored"));
+        }
+    }
+    Err(error.context("write failed AND the previous macro could not be restored"))
 }
 
 /// The active profile, counted from 0, and the number of profiles.
@@ -317,5 +379,59 @@ mod tests {
         let no_click = with_button(&old, 0, [0; 4]);
         assert!(write(&mut mouse, Block::Buttons, 4, &no_click).is_err());
         assert_eq!(mouse.writes, 0);
+    }
+
+    /// Holds one macro, and spoils the next `bad` writes.
+    struct Slot(Vec<u8>, usize, Vec<Vec<u8>>);
+
+    impl Transport for Slot {
+        fn get(&mut self, report: u8, _: usize) -> Result<Vec<u8>> {
+            Ok(match report {
+                CONTROL => vec![CONTROL, 1, 0, 0],
+                _ => self.0.clone(),
+            })
+        }
+
+        fn set(&mut self, data: &[u8]) -> Result<()> {
+            if data[0] == CONTROL {
+                self.2.push(data.to_vec());
+            } else {
+                self.0 = data.to_vec();
+                if self.1 > 0 {
+                    self.1 -= 1;
+                    self.0[90] ^= 1;
+                }
+            }
+            Ok(())
+        }
+
+        fn wait(&mut self, _: Duration) {}
+    }
+
+    #[test]
+    fn reads_and_writes_macros() {
+        let of = |slot, mark| {
+            let mut data = vec![0; MACRO_LEN];
+            data[..5].copy_from_slice(&[8, 0x13, 4, 2, slot]);
+            data[45] = mark;
+            set_checksum(&mut data);
+            data
+        };
+        let empty = || Slot(vec![0xff; MACRO_LEN], 0, vec![]);
+        let mut mouse = empty();
+        assert_eq!(read_macro(&mut mouse, 2, 17).unwrap(), None);
+        assert_eq!(mouse.2, [[4, 2, 17, 0]]);
+        write_macro(&mut mouse, &of(17, 1)).unwrap();
+        assert_eq!(read_macro(&mut mouse, 2, 17).unwrap(), Some(of(17, 1)));
+        assert!(read_macro(&mut mouse, 2, 16).is_err(), "of another button");
+
+        mouse.1 = 2;
+        assert!(write_macro(&mut mouse, &of(17, 2)).is_err());
+        assert_eq!(mouse.0, of(17, 1), "restored");
+
+        let mut mouse = empty();
+        assert!(write_macro(&mut mouse, &of(18, 1)).is_err());
+        assert!(write_macro(&mut mouse, &of(17, 1)[1..]).is_err());
+        assert!(mouse.0.iter().all(|b| *b == 0xff));
     }
 }

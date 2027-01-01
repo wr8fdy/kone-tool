@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn restores_only_what_differs() {
         let dir = dir("restore");
-        let mut held = OnMouse::open(dir.clone());
+        let mut held = OnMouse::open(Model::Air, dir.clone());
         held.set(&macro_of("a", 9)).unwrap();
         held.set(&macro_of("b", 10)).unwrap();
         let before = mouse(&[(9, MACRO_HOLD), (10, MACRO_TOGGLE), (11, MACRO_TOGGLE)]);

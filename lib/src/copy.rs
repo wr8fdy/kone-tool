@@ -152,7 +152,7 @@ mod tests {
     fn copies_buttons_and_the_macros_it_knows() {
         let dir = std::env::temp_dir().join(format!("kone-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut held = OnMouse::open(dir.clone());
+        let mut held = OnMouse::open(Model::Air, dir.clone());
         held.set(&record_of("a", 0, 9)).unwrap();
         let source = table(
             0,

@@ -10,12 +10,12 @@ use cosmic::{Element, theme};
 use crate::{accent, choice, class, group, keys, state};
 use kone::app::Work;
 use kone::app::chart::{Chart, strip};
-use kone::app::macros::{Draft, Kind, Message, Mode, Page, Place, TARGETS};
+use kone::app::macros::{Draft, Kind, Message, Mode, Page, Place};
 use kone::app::recorder::Recorder;
 use kone::app::words::{ago, place, time};
 use kone::decode::{self, EVENTS_LEN, Macro, Playback, macro_trigger, record};
+use kone::hid::Model;
 use kone::library::{self, Content};
-use kone::protocol::SLOTS;
 use kone::timers::Play;
 
 const CHART_WIDTH: f32 = 700.0;
@@ -133,7 +133,7 @@ impl<'a> View<'a> {
         let Some(table) = table else {
             return (vec![], vec![text::body("Reading the mouse...").into()]);
         };
-        let slots: Vec<u8> = (0..SLOTS)
+        let slots: Vec<u8> = (0..2 * self.page.model.inputs())
             .filter(|&s| macro_trigger(table, s).is_some())
             .collect();
         if slots.is_empty() {
@@ -152,7 +152,7 @@ impl<'a> View<'a> {
                 .as_ref()
                 .and_then(|m| m.name(profile, slot));
             let label = widget::column::with_children(vec![
-                text::caption(decode::slot_name(slot)).into(),
+                text::caption(decode::slot_name_on(self.page.model, slot)).into(),
                 text::body(name.unwrap_or_else(|| "Name unknown".into())).into(),
             ]);
             widget::button::custom(label)
@@ -172,7 +172,10 @@ impl<'a> View<'a> {
         let decoded = known.and_then(|data| Some((data, Macro::decode(data).ok()?)));
         let Some((data, m)) = decoded else {
             page.push(
-                text::body("This PC hasn't seen this macro yet. Start it with its button, then press Save from mouse.")
+                text::body(match self.page.model {
+                    Model::Air => "This PC hasn't seen this macro yet. Start it with its button, then press Save from mouse.",
+                    Model::Ultra => "The mouse has no macro for this button yet.",
+                })
                     .into(),
             );
             return (list, page);
@@ -212,20 +215,26 @@ impl<'a> View<'a> {
     }
 
     fn mouse_bar(&self, ready: bool, work: Option<Work>) -> Element<'a, Message> {
-        let status = if self.page.status.is_empty() {
+        let ultra = self.page.model == Model::Ultra;
+        let status = if self.page.status.is_empty() && ultra {
+            "These are the macros on the mouse."
+        } else if self.page.status.is_empty() {
             "The mouse can't list its macros, so this shows what was last written or saved from here."
         } else {
             &self.page.status
         };
-        widget::row::with_children(vec![
-            state(work, status),
-            widget::button::standard("Save from mouse")
-                .on_press_maybe((ready && work.is_none()).then_some(Message::Read))
-                .into(),
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
+        let mut bar = vec![state(work, status)];
+        if !ultra {
+            bar.push(
+                widget::button::standard("Save from mouse")
+                    .on_press_maybe((ready && work.is_none()).then_some(Message::Read))
+                    .into(),
+            );
+        }
+        widget::row::with_children(bar)
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
     }
 
     fn backups_page(&self) -> Vec<Element<'a, Message>> {
@@ -242,7 +251,7 @@ impl<'a> View<'a> {
         for (i, saved) in self.page.saved.iter().enumerate() {
             let entries = self.page.library.iter().flat_map(|l| &l.entries);
             let origin = if let Some(slot) = library::slot_of(&saved.id) {
-                format!("was on {}", place(slot.0, slot.1))
+                format!("was on {}", place(slot.0, slot.1, slot.2))
             } else if entries.into_iter().any(|e| e.id() == saved.id) {
                 "earlier version".into()
             } else {
@@ -293,7 +302,7 @@ impl<'a> View<'a> {
                         .iter()
                         .any(|o| o.path != e.path && o.content.name() == name)
                 {
-                    name = format!("{name} (profile {}, {})", p + 1, decode::slot_name(slot));
+                    name = format!("{name} ({})", place(e.origin(), p, slot));
                 }
                 names.push(
                     choice(name, i == self.page.picked, Message::Pick(i))
@@ -332,7 +341,7 @@ impl<'a> View<'a> {
             page.push(timeline);
             return page;
         };
-        page.push(head(&draft).map(own));
+        page.push(head(&draft, self.page.model).map(own));
         let body = match self.page.mode {
             Mode::Record => self.record_page().map(own),
             Mode::Edit => {
@@ -349,7 +358,12 @@ impl<'a> View<'a> {
                 ])
                 .spacing(8)
                 .align_y(Alignment::Center);
-                let edit = widget::column::with_children(vec![describe.into(), editor(&draft)]);
+                let mut edit = vec![editor(&draft)];
+                // It describes keys that repeat.
+                if self.page.model == Model::Air {
+                    edit.insert(0, describe.into());
+                }
+                let edit = widget::column::with_children(edit);
                 Element::from(edit.spacing(8)).map(own)
             }
             Mode::Text => self.text_page(),
@@ -529,15 +543,17 @@ impl<'a> View<'a> {
             &self.page.status
         };
         let picked = self.page.content().is_some();
-        let targets: Vec<String> = TARGETS
+        let targets: Vec<String> = self
+            .page
+            .targets()
             .iter()
             .map(|&slot| match table.map(|t| record(t, slot)) {
                 Some(now) => format!(
                     "{} - {}",
-                    decode::slot_name(slot),
+                    decode::slot_name_on(self.page.model, slot),
                     self.page.describe(profile, slot, now)
                 ),
-                None => decode::slot_name(slot),
+                None => decode::slot_name_on(self.page.model, slot),
             })
             .collect();
         let on = |yes: bool, message| (yes && work.is_none()).then_some(message);
@@ -557,17 +573,21 @@ impl<'a> View<'a> {
                 .on_press_maybe(on(unsaved && valid, Message::Save))
                 .into(),
         ]);
-        let second = widget::row::with_children(vec![
+        let mut second = vec![
             widget::Space::new().width(Length::Fill).into(),
             text::body(format!("Put it in profile {} on", profile + 1)).into(),
             widget::dropdown(targets, Some(self.page.target), Message::Target).into(),
-            widget::button::standard("Check")
-                .on_press_maybe(on(self.page.written.is_some(), Message::Check))
-                .into(),
             widget::button::suggested("Write to mouse")
                 .on_press_maybe(on(picked && valid && table.is_some(), Message::Write))
                 .into(),
-        ]);
+        ];
+        // Writing to the Ultra checks it already.
+        if self.page.model == Model::Air {
+            let check = widget::button::standard("Check")
+                .on_press_maybe(on(self.page.written.is_some(), Message::Check));
+            second.insert(3, check.into());
+        }
+        let second = widget::row::with_children(second);
         widget::column::with_children(vec![
             first.spacing(8).align_y(Alignment::Center).into(),
             second.spacing(8).align_y(Alignment::Center).into(),
@@ -592,18 +612,20 @@ fn input<'a>(hint: &'static str, value: &str, width: f32) -> widget::TextInput<'
 }
 
 /// What all ways of editing have in common.
-fn head<'a>(draft: &Draft) -> Element<'a, Message> {
+fn head<'a>(draft: &Draft, model: Model) -> Element<'a, Message> {
     let plays = [
         ("Click to start and stop", Play::Toggle),
         ("While held", Play::Hold),
         ("Once per press", Play::Once),
     ];
     let plays = plays.map(|(name, p)| choice(name, p == draft.play, Message::Play(p)).into());
+    let runs = match model {
+        Model::Air => widget::row::with_children(plays).spacing(6).into(),
+        Model::Ultra => text::body("Once per press. This mouse can't loop macros.").into(),
+    };
     let name = input("Name", &draft.name, 300.0).on_input(Message::Name);
-    let fields = widget::column::with_children(vec![
-        field("Name", name.into()),
-        field("Runs", widget::row::with_children(plays).spacing(6).into()),
-    ]);
+    let fields =
+        widget::column::with_children(vec![field("Name", name.into()), field("Runs", runs)]);
     group("Macro", "", [], fields.spacing(8).into())
 }
 

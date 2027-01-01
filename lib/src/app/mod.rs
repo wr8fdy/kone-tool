@@ -228,7 +228,7 @@ impl Session {
 
     /// Whether this mouse has anything to show there.
     pub fn has_page(&self, page: Page) -> bool {
-        self.model() == Model::Air || !matches!(page, Page::Macros | Page::Dock)
+        self.model() == Model::Air || page != Page::Dock
     }
 
     fn show(&mut self, model: Model) {
@@ -508,7 +508,7 @@ impl Session {
                 self.profile.status = if plan.skipped.is_empty() {
                     "They are already the same.".into()
                 } else if self.model() == Model::Ultra {
-                    "Only macros differ, and those can't be copied on this mouse yet.".into()
+                    "Only macros differ, and the mouse has none for those buttons.".into()
                 } else {
                     "Only macros differ, and those aren't saved on this PC. Start one, then use Save from mouse on the macros page.".into()
                 };
@@ -854,6 +854,9 @@ impl Session {
                 self.macro_work = None;
                 self.macros.read(&data);
             }
+            Update::Macro(profile, slot, data) => {
+                self.macros.seen(profile, slot, data.as_deref());
+            }
             Update::MacroChecked(same) => {
                 self.macro_work = None;
                 self.macros.checked(same);
@@ -1143,7 +1146,7 @@ mod tests {
             every_ms: 100,
         };
         let file = MacroFile::with_timers("x", vec![timer]);
-        let mut held = OnMouse::open(dir.join("held"));
+        let mut held = OnMouse::open(Model::Air, dir.join("held"));
         for profile in [0, 1] {
             let data = file.build().unwrap().encode(profile, 9).unwrap();
             held.set(&data).unwrap();
@@ -1379,7 +1382,7 @@ mod tests {
     #[test]
     fn edits_the_ultra() {
         let mut app = Session::open();
-        app.page = Page::Macros;
+        app.page = Page::Dock;
         let (commands, receiver) = Commands::new(Model::Ultra);
         app.mouse(Update::Started(commands));
         assert_eq!((app.page, app.input), (Page::Buttons, 0));
@@ -1403,7 +1406,7 @@ mod tests {
         app.update(Message::Layer(true));
         assert_eq!(record(&table, app.slot()), [0, 0, 1, 1], "its own layer");
 
-        assert!(app.has_page(Page::Backup) && !app.has_page(Page::Macros));
+        assert!(app.has_page(Page::Macros) && !app.has_page(Page::Dock));
         app.update(Message::Input(8));
         app.update(Message::Assign([0, 0x49, 0, 6]));
         // The mouse changed another button meanwhile.

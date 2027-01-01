@@ -194,7 +194,8 @@ see `lib/src/dock.rs`. Other reports, such as the factory reset, are never sent.
 The Kone Pure Ultra (`1e7d:2dd2`) speaks the protocol of the Kain 120, described in
 https://github.com/crt0512/rockcat-swarm. Seen on a real one with firmware 1.06:
 settings have 63 bytes, and the button table has 77, for nine inputs on two layers.
-The applet and the settings window support it, but without macros.
+The applet and the settings window support it. It runs
+macros only once per press, and tells which ones it holds.
 
 Seen on a real `1e7d:2cb2`, USB release 0051, over the cable:
 
