@@ -2,12 +2,13 @@
 //! each profile's lights.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::mpsc::Sender;
 
-use crate::link::{self, Block, Command, State, Update};
+use crate::hid::Model;
+use crate::link::{self, Block, Command, Commands, State, Update};
 use crate::names::Names;
 use crate::notice::{self, Notice};
 use crate::settings::Settings;
+use crate::ultra;
 
 /// Something happened that the panel has to know.
 #[derive(Debug, Clone)]
@@ -20,7 +21,7 @@ pub enum Event {
 /// Reports events from threads of its own, until `send` returns false.
 pub fn start(send: impl Fn(Event) -> bool + Clone + Send + 'static) {
     let mouse = send.clone();
-    link::start(move |update| mouse(Event::Mouse(update)));
+    link::start(&Model::ALL, move |update| mouse(Event::Mouse(update)));
     std::thread::spawn(move || {
         // Without it, changes show up with the next refresh.
         let _ = notice::watch(|n| send(Event::Changed(n)));
@@ -29,7 +30,9 @@ pub fn start(send: impl Fn(Event) -> bool + Clone + Send + 'static) {
 
 #[derive(Default)]
 pub struct Panel {
-    commands: Option<Sender<Command>>,
+    commands: Option<Commands>,
+    /// The mice to choose from.
+    pub connected: Vec<Model>,
     /// `None` while no mouse is connected.
     pub state: Option<State>,
     pub error: Option<String>,
@@ -46,8 +49,32 @@ impl Panel {
         match event {
             Event::Mouse(update) => self.update(update),
             Event::Changed(Notice::Names) => self.read_names(),
-            Event::Changed(Notice::Settings(profile)) => self.read_lights(profile),
+            Event::Changed(Notice::Settings(profile)) => {
+                if self.model() == Model::Air {
+                    self.read_lights(profile);
+                }
+            }
+            Event::Changed(Notice::Chosen(model)) => self.send(Command::Choose(model)),
         }
+    }
+
+    /// The mouse that is shown.
+    pub fn model(&self) -> Model {
+        self.commands.as_ref().map_or(Model::Air, Commands::model)
+    }
+
+    /// Shows another mouse, here and in the panels of other screens.
+    pub fn choose(&mut self, model: Model) {
+        // The notice from `watch` would do, if it works.
+        self.send(Command::Choose(model));
+        if let Err(e) = notice::choose(model) {
+            self.error = Some(format!("The choice isn't remembered: {e:#}"));
+        }
+    }
+
+    /// Whether `Command::Switch` works. The Ultra can only be read so far.
+    pub fn can_switch(&self) -> bool {
+        self.model() == Model::Air
     }
 
     /// `None` if it isn't known yet, or if the lights have no colour of their own.
@@ -69,7 +96,7 @@ impl Panel {
 
     /// Keeps the names it has if the file can't be read.
     pub fn read_names(&mut self) {
-        if let Ok(names) = Names::default_path().and_then(Names::open) {
+        if let Ok(names) = Names::default_path(self.model()).and_then(Names::open) {
             self.names = names;
         }
     }
@@ -95,7 +122,16 @@ impl Panel {
 
     pub fn update(&mut self, update: Update) {
         match update {
-            Update::Started(commands) => self.commands = Some(commands),
+            Update::Started(commands) => {
+                let changed = commands.model() != self.model();
+                self.commands = Some(commands);
+                if changed {
+                    self.forget();
+                    self.names = Names::default();
+                    self.read_names();
+                }
+            }
+            Update::Connected(models) => self.connected = models,
             Update::State(state) => {
                 self.state = Some(state);
                 self.error = None;
@@ -117,7 +153,10 @@ impl Panel {
             },
             Update::Data(Block::Settings, profile, data) => {
                 self.reading = None;
-                let colour = Settings::new(data).ok().and_then(|s| s.main_colour());
+                let colour = match self.model() {
+                    Model::Air => Settings::new(data).ok().and_then(|s| s.main_colour()),
+                    Model::Ultra => ultra::main_colour(&data),
+                };
                 self.colours.insert(profile, colour);
                 self.read_next();
             }
@@ -140,14 +179,17 @@ impl Panel {
             | Update::DockWritten(_)
             | Update::DockFailed(_)
             | Update::NoDock => {}
-            Update::Unplugged => {
-                self.state = None;
-                self.error = None;
-                self.reading = None;
-                self.stale.clear();
-                self.colours.clear();
-            }
+            Update::Unplugged => self.forget(),
         }
+    }
+
+    /// Everything about the mouse that was shown.
+    fn forget(&mut self) {
+        self.state = None;
+        self.error = None;
+        self.reading = None;
+        self.stale.clear();
+        self.colours.clear();
     }
 }
 
@@ -187,7 +229,7 @@ mod tests {
 
     #[test]
     fn reads_the_active_profile_then_the_others_once() {
-        let (commands, receiver) = std::sync::mpsc::channel();
+        let (commands, receiver) = Commands::new(Model::Air);
         let mut panel = Panel::default();
         let state = |profile| {
             Update::State(State {
@@ -200,16 +242,17 @@ mod tests {
         panel.update(state(1));
         panel.update(state(1));
         for profile in [1, 0, 2] {
-            let asked: Vec<_> = receiver.try_iter().collect();
+            let asked: Vec<_> = receiver.try_iter().map(|(_, c)| c).collect();
             assert_eq!(asked, [Command::Read(Block::Settings, profile)]);
             panel.update(Update::Data(Block::Settings, profile, Vec::new()));
         }
         assert_eq!(receiver.try_iter().count(), 0);
+        assert!(panel.colours.len() == 3 && panel.can_switch());
         // Two quick switches: the last one is read after the first.
         panel.update(Update::Profile(1));
         panel.update(Update::Profile(2));
         for profile in [1, 2] {
-            let asked: Vec<_> = receiver.try_iter().collect();
+            let asked: Vec<_> = receiver.try_iter().map(|(_, c)| c).collect();
             assert_eq!(asked, [Command::Read(Block::Settings, profile)]);
             panel.update(Update::Data(Block::Settings, profile, Vec::new()));
         }
@@ -222,5 +265,14 @@ mod tests {
             1,
             "asked again after a failure"
         );
+        // Nothing of the Air is left when the Ultra is shown.
+        let (commands, receiver) = Commands::new(Model::Ultra);
+        panel.update(Update::Started(commands));
+        assert!(panel.state.is_none() && panel.colours.is_empty());
+        assert!(!panel.can_switch());
+        panel.update(state(0));
+        let asked: Vec<_> = receiver.try_iter().collect();
+        let expected = Command::Read(Block::Settings, 0);
+        assert_eq!(asked, [(Model::Ultra, expected)]);
     }
 }

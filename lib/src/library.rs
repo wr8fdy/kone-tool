@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 
 use crate::backup;
 use crate::decode::Macro;
+use crate::hid::Model;
 use crate::protocol::{MACRO_LEN, PROFILES, SLOTS};
 use crate::timers::MacroFile;
 
@@ -313,8 +314,11 @@ pub struct OnMouse {
 }
 
 impl OnMouse {
-    pub fn default_dir() -> Result<PathBuf> {
-        Ok(backup::data_dir()?.join("on-mouse"))
+    pub fn default_dir(model: Model) -> Result<PathBuf> {
+        Ok(backup::data_dir()?.join(match model {
+            Model::Air => "on-mouse",
+            Model::Ultra => "on-mouse-ultra",
+        }))
     }
 
     /// Files that can't be used are ignored: they only cost a name.

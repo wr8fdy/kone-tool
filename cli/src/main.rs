@@ -34,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Find the mouse without sending it anything
+    /// Find the mice without sending them anything
     Find,
     /// Switch to a profile
     Profile {
@@ -175,7 +175,12 @@ impl Action {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Find => {
-            print_device(&hid::find()?);
+            let models = hid::connected();
+            // Without any, the error says what to connect.
+            let air = models.is_empty().then_some(hid::Model::Air);
+            for model in models.into_iter().chain(air) {
+                print_device(&hid::find_model(model)?);
+            }
             Ok(())
         }
         Command::Profile { profile } => {
@@ -373,7 +378,7 @@ fn ultra_backup(file: Option<PathBuf>) -> Result<()> {
     let file = file.unwrap_or_else(|| format!("kone-pure-ultra-{now}.json").into());
     ensure!(!file.exists(), "{} already exists", file.display());
 
-    let device = hid::find_ultra()?;
+    let device = hid::find_model(hid::Model::Ultra)?;
     print_device(&device);
     let mut mouse = HidReports::open(&device.node)?;
     let mut b = Backup::new(&device, now);
@@ -431,7 +436,7 @@ fn write_macro(profile: u8, slot: u8, file: &Path, dry_run: bool, check: bool) -
         println!("Verified: {place} holds exactly this macro.");
         return Ok(());
     }
-    let mut on_mouse = OnMouse::open(OnMouse::default_dir()?);
+    let mut on_mouse = OnMouse::open(OnMouse::default_dir(hid::Model::Air)?);
     if on_mouse.replace(profile, slot, &Backups::new(Backups::default_dir()?))? {
         println!("The macro that was there is backed up; the settings window can restore it.");
     }

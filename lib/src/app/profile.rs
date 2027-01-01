@@ -3,6 +3,7 @@
 use super::{Dialog, Message as AppMessage};
 use crate::copy::{Parts, Plan};
 use crate::decode::slot_name;
+use crate::hid::Model;
 use crate::names::Names;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +39,8 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn open() -> Self {
-        let names = Names::default_path().and_then(Names::open);
+    pub fn open(model: Model) -> Self {
+        let names = Names::default_path(model).and_then(Names::open);
         let (names, status) = match names {
             Ok(names) => (names, String::new()),
             Err(e) => (Names::default(), format!("Can't read the names: {e:#}")),

@@ -1,6 +1,7 @@
 //! Talks to the mouse on its own threads, so that a window never waits.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,14 +11,16 @@ use crate::actions::{Record, has_left_click};
 use crate::backup;
 use crate::decode::{Macro, record};
 use crate::dock::{self, Lights};
-use crate::hid::{self, Event, Events, HidRaw, HidReports};
+use crate::hid::{self, DeviceInfo, Event, Events, HidRaw, HidReports, Model};
 use crate::notice;
 use crate::protocol::{Asleep, Direct, Mouse, with_button};
 use crate::settings;
+use crate::ultra;
 
 /// The mouse announces its own profile button, but not a switch made by
 /// another program, and not the battery level.
 const REFRESH: Duration = Duration::from_secs(60);
+/// How often to look for mice that came or went.
 const RECONNECT: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(2);
 /// Between two requests, so that another program gets its turn. The panel runs
@@ -37,6 +40,8 @@ pub enum Block {
 /// Profiles are counted from 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    /// Show this mouse. While it isn't there, another one may be shown.
+    Choose(Model),
     Refresh,
     Switch(u8),
     Read(Block, u8),
@@ -64,10 +69,48 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// Whether it would do something else, or harm, on another mouse.
+    fn needs_its_mouse(&self) -> bool {
+        !matches!(
+            self,
+            Self::Choose(_) | Self::Refresh | Self::ReadDock | Self::WriteDock { .. }
+        )
+    }
+}
+
+/// Sends commands for one mouse. Once another one is shown, those that are
+/// still waiting are dropped.
+#[derive(Debug, Clone)]
+pub struct Commands {
+    model: Model,
+    sender: Sender<(Model, Command)>,
+}
+
+impl Commands {
+    pub fn new(model: Model) -> (Self, Receiver<(Model, Command)>) {
+        let (sender, receiver) = mpsc::channel();
+        (Self { model, sender }, receiver)
+    }
+
+    pub fn model(&self) -> Model {
+        self.model
+    }
+
+    /// Fails once nobody listens any more.
+    pub fn send(&self, command: Command) -> Result<()> {
+        let sent = self.sender.send((self.model, command));
+        sent.ok().context("the connection has ended")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Update {
-    /// Commands go here. Sent once, first.
-    Started(Sender<Command>),
+    /// Commands go here. Sent first, and again when another mouse is shown: then
+    /// nothing that was known about the mouse is true any more.
+    Started(Commands),
+    /// The mice to choose from, whenever that changes.
+    Connected(Vec<Model>),
     State(State),
     /// The mouse switched by itself.
     Profile(u8),
@@ -104,56 +147,152 @@ pub struct State {
     pub battery: Option<u8>,
 }
 
+/// Which mouse is shown. Both threads send what they learn about it only while
+/// they hold the lock, so nothing about the last one comes after `Started`.
+struct Shown {
+    /// What the program can show, the preferred one first.
+    offered: &'static [Model],
+    chosen: Model,
+    connected: Vec<Model>,
+    commands: Commands,
+}
+
+impl Shown {
+    fn new(offered: &'static [Model], chosen: Option<Model>, commands: Commands) -> Self {
+        Self {
+            offered,
+            chosen: chosen.unwrap_or(commands.model),
+            connected: Vec::new(),
+            commands,
+        }
+    }
+
+    /// Takes note of the mice that are there, and returns what to report.
+    fn follow(&mut self, mut connected: Vec<Model>) -> Vec<Update> {
+        connected.retain(|m| self.offered.contains(m));
+        let mut updates = Vec::new();
+        // Without any mouse the last one stays, as it will likely come back.
+        let now = if connected.contains(&self.chosen) {
+            self.chosen
+        } else {
+            connected.first().copied().unwrap_or(self.commands.model)
+        };
+        if now != self.commands.model {
+            self.commands.model = now;
+            updates.push(Update::Started(self.commands.clone()));
+        }
+        if connected != self.connected {
+            updates.push(Update::Connected(connected.clone()));
+            self.connected = connected;
+        }
+        updates
+    }
+
+    /// What to do for a command that was sent for `meant`.
+    fn admit(&self, meant: Model, command: Command) -> Command {
+        match command {
+            Command::Choose(_) => Command::Refresh,
+            c if c.needs_its_mouse() && meant != self.commands.model => Command::Refresh,
+            c => c,
+        }
+    }
+}
+
+/// What a panic in the other thread left behind is still usable.
+fn lock(shown: &Mutex<Shown>) -> MutexGuard<'_, Shown> {
+    shown.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Starts with the mouse that was chosen last, if it is one of the `offered`.
 /// `send` returns false once nobody listens any more.
-pub fn start(send: impl Fn(Update) -> bool + Clone + Send + 'static) {
-    let (commands, receiver) = mpsc::channel();
+pub fn start(offered: &'static [Model], send: impl Fn(Update) -> bool + Clone + Send + 'static) {
+    let chosen = notice::chosen().filter(|m| offered.contains(m));
+    let first = chosen.or(offered.first().copied()).unwrap_or(Model::Air);
+    let (commands, receiver) = Commands::new(first);
     send(Update::Started(commands.clone()));
-    let listener = send.clone();
-    thread::spawn(move || listen(&listener, &commands));
-    thread::spawn(move || work(&send, &receiver));
+    let shown = Arc::new(Mutex::new(Shown::new(offered, chosen, commands)));
+    let (listener, seen) = (send.clone(), shown.clone());
+    thread::spawn(move || listen(&listener, &seen));
+    thread::spawn(move || work(&send, &shown, &receiver));
 }
 
 /// Follows the mouse being plugged in, used and unplugged.
-fn listen(send: &impl Fn(Update) -> bool, commands: &Sender<Command>) {
+fn listen(send: &impl Fn(Update) -> bool, shown: &Mutex<Shown>) {
     loop {
-        if let Ok(device) = hid::find()
+        let commands = lock(shown).commands.clone();
+        let model = commands.model;
+        let changed = || {
+            let now = lock(shown);
+            let mut connected = hid::connected();
+            connected.retain(|m| now.offered.contains(m));
+            now.commands.model != model || now.connected != connected
+        };
+        // Sends it unless another mouse is shown by now.
+        let tell = |update| {
+            let now = lock(shown);
+            now.commands.model != model || send(update)
+        };
+        if let Ok(device) = hid::find_model(model)
             && let Ok(mut events) = Events::open(&device)
         {
             if commands.send(Command::Refresh).is_err() {
                 return;
             }
-            // The receiver stays when the mouse is put on its cable.
-            let patience = if device.wireless { RECONNECT } else { REFRESH };
-            while let Ok(event) = events.next(patience) {
+            while let Ok(event) = events.next(RECONNECT) {
                 let update = match event {
                     Some(Event::Profile(profile)) => Update::Profile(profile),
                     Some(Event::DpiStage(stage)) => Update::DpiStage(stage),
-                    None if device.wireless
-                        && hid::find().is_ok_and(|now| now.node != device.node) =>
+                    // The receiver stays when the mouse is put on its cable.
+                    None if changed()
+                        || hid::find_model(model).is_ok_and(|now| now.node != device.node) =>
                     {
                         break;
                     }
                     None => continue,
                 };
-                if !send(update) {
+                if !tell(update) {
                     return;
                 }
             }
         }
-        if hid::find().is_err() && !send(Update::Unplugged) {
+        // The other thread finds out what to show.
+        if changed() && commands.send(Command::Refresh).is_err() {
+            return;
+        }
+        if !hid::connected().contains(&model) && !tell(Update::Unplugged) {
             return;
         }
         thread::sleep(RECONNECT);
     }
 }
 
-fn work(send: &impl Fn(Update) -> bool, commands: &Receiver<Command>) {
+fn work(
+    send: &impl Fn(Update) -> bool,
+    shown: &Mutex<Shown>,
+    commands: &Receiver<(Model, Command)>,
+) {
     let mut refresh = REFRESH;
     loop {
-        let command = match commands.recv_timeout(refresh) {
-            Ok(command) => command,
-            Err(RecvTimeoutError::Timeout) => Command::Refresh,
+        let received = match commands.recv_timeout(refresh) {
+            Ok(received) => Some(received),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let (model, command) = {
+            let mut shown = lock(shown);
+            if let Some((_, Command::Choose(model))) = received
+                && shown.offered.contains(&model)
+            {
+                shown.chosen = model;
+            }
+            for update in shown.follow(hid::connected()) {
+                if !send(update) {
+                    return;
+                }
+            }
+            let model = shown.commands.model;
+            let (meant, command) = received.unwrap_or((model, Command::Refresh));
+            (model, shown.admit(meant, command))
         };
         if let Command::ReadDock | Command::WriteDock { .. } = command {
             let update =
@@ -164,11 +303,15 @@ fn work(send: &impl Fn(Update) -> bool, commands: &Receiver<Command>) {
             continue;
         }
         let only_looking = command == Command::Refresh;
-        let result = run(command, send);
+        let result = hid::find_model(model).and_then(|device| match model {
+            Model::Air => run(&device, command, send),
+            Model::Ultra => run_ultra(&device, &command),
+        });
         refresh = next_refresh(refresh, result.is_err());
         let update = match result {
             Ok(update) => update,
-            Err(_) if hid::find().is_err() => Update::Unplugged,
+            // Two of the same kind also fail, but nothing was unplugged.
+            Err(_) if !hid::connected().contains(&model) => Update::Unplugged,
             Err(e) if only_looking && e.is::<Asleep>() => Update::Asleep,
             Err(e) => Update::Failed(format!("{e:#}")),
         };
@@ -176,6 +319,30 @@ fn work(send: &impl Fn(Update) -> bool, commands: &Receiver<Command>) {
             return;
         }
         thread::sleep(TURN);
+    }
+}
+
+/// Only reads so far.
+fn run_ultra(device: &DeviceInfo, command: &Command) -> Result<Update> {
+    let mut mouse = HidReports::open(&device.node)?;
+    match *command {
+        Command::Refresh => {
+            let (profile, enabled) = ultra::active_profile(&mut mouse)?;
+            Ok(Update::State(State {
+                profile,
+                enabled,
+                battery: None,
+            }))
+        }
+        Command::Read(Block::Buttons, profile) => {
+            let data = ultra::block(&mut mouse, ultra::Block::Buttons, profile)?;
+            Ok(Update::Data(Block::Buttons, profile, data))
+        }
+        Command::Read(Block::Settings, profile) => {
+            let data = ultra::block(&mut mouse, ultra::Block::Settings, profile)?;
+            Ok(Update::Data(Block::Settings, profile, data))
+        }
+        _ => anyhow::bail!("this isn't supported for the {} yet", device.model.name()),
     }
 }
 
@@ -208,13 +375,13 @@ fn run_dock(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> 
 }
 
 /// Opens the mouse only for this one command, so other programs can use it.
-fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
-    let mut mouse = Mouse::connect(HidRaw::open(&hid::find()?)?)?;
+fn run(device: &DeviceInfo, command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
+    let mut mouse = Mouse::connect(HidRaw::open(device)?)?;
     let progress = |part| {
         send(Update::Progress(part));
     };
     match command {
-        Command::Refresh => {}
+        Command::Refresh | Command::Choose(_) => {}
         Command::Switch(profile) => {
             mouse.set_profile(profile)?;
         }
@@ -229,10 +396,17 @@ fn run(command: Command, send: &impl Fn(Update) -> bool) -> Result<Update> {
         Command::Write {
             block: Block::LiftOff,
             profile,
+            old,
             new,
-            ..
         } => {
             let height = *new.first().context("no lift-off height")?;
+            let now = vec![mouse.lift_off()?];
+            if now != old {
+                send(Update::Data(Block::LiftOff, profile, now));
+                anyhow::bail!(
+                    "another program changed the lift-off distance, so it wasn't saved; try again"
+                );
+            }
             mouse.set_lift_off(height)?;
             return Ok(Update::Written(Block::LiftOff, profile, new));
         }
@@ -334,6 +508,60 @@ fn save_file(name: &str, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Model::{Air, Ultra};
+
+    fn shown(chosen: Option<Model>) -> Shown {
+        Shown::new(&Model::ALL, chosen, Commands::new(chosen.unwrap_or(Air)).0)
+    }
+
+    /// The mouse that is announced, and the list, if they changed.
+    fn follow(shown: &mut Shown, connected: &[Model]) -> (Option<Model>, Option<Vec<Model>>) {
+        let (mut started, mut list) = (None, None);
+        for update in shown.follow(connected.to_vec()) {
+            match update {
+                Update::Started(c) => started = Some(c.model()),
+                Update::Connected(all) => list = Some(all),
+                other => panic!("{other:?}"),
+            }
+        }
+        (started, list)
+    }
+
+    #[test]
+    fn shows_the_chosen_mouse_or_the_one_that_is_there() {
+        let mut s = shown(None);
+        let both = vec![Air, Ultra];
+        assert_eq!(follow(&mut s, &both), (None, Some(both.clone())));
+        assert_eq!(follow(&mut s, &both), (None, None));
+        s.chosen = Ultra;
+        assert_eq!(follow(&mut s, &both), (Some(Ultra), None));
+        assert_eq!(follow(&mut s, &[Air]), (Some(Air), Some(vec![Air])));
+        assert_eq!(follow(&mut s, &[]), (None, Some(vec![])), "stays");
+        assert_eq!(follow(&mut s, &both), (Some(Ultra), Some(both)));
+
+        let mut only_air = Shown::new(&[Air], None, Commands::new(Air).0);
+        assert_eq!(follow(&mut only_air, &[Ultra]), (None, None));
+    }
+
+    #[test]
+    fn never_writes_to_another_mouse_than_was_meant() {
+        let mut s = shown(None);
+        s.follow(vec![Air, Ultra]);
+        let write = Command::Write {
+            block: Block::Buttons,
+            profile: 0,
+            old: vec![],
+            new: vec![],
+        };
+        assert_eq!(s.admit(Air, write.clone()), write);
+        // The Air is unplugged while the command waits.
+        s.follow(vec![Ultra]);
+        for command in [write, Command::Switch(1), Command::ReadMacro] {
+            assert_eq!(s.admit(Air, command.clone()), Command::Refresh);
+            assert_eq!(s.admit(Ultra, command.clone()), command);
+        }
+        assert_eq!(s.admit(Air, Command::ReadDock), Command::ReadDock);
+    }
 
     #[test]
     fn tries_again_soon_after_a_failure() {

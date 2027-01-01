@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 
 use crate::backup;
+use crate::hid::Model;
 
 pub const MAX_LEN: usize = 16;
 
@@ -19,8 +20,11 @@ pub struct Names {
 }
 
 impl Names {
-    pub fn default_path() -> Result<PathBuf> {
-        Ok(backup::data_dir()?.join("profile-names.json"))
+    pub fn default_path(model: Model) -> Result<PathBuf> {
+        Ok(backup::data_dir()?.join(match model {
+            Model::Air => "profile-names.json",
+            Model::Ultra => "profile-names-ultra.json",
+        }))
     }
 
     /// Without a file no profile has a name.

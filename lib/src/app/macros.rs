@@ -12,6 +12,7 @@ use super::words::place;
 use super::{Dialog, Message as AppMessage};
 use crate::actions::{self, Record};
 use crate::decode::{Macro, Playback, macro_trigger};
+use crate::hid::Model;
 use crate::library::{self, Backups, Content, Library, OnMouse, Saved};
 use crate::script;
 use crate::timers::{MacroFile, Play, Random, Step, Timer, timers_from_text};
@@ -324,7 +325,7 @@ impl Page {
             }
             Err(e) => status = format!("The macro library can't be used: {e:#}"),
         }
-        let on_mouse = OnMouse::default_dir().ok().map(OnMouse::open);
+        let on_mouse = OnMouse::default_dir(Model::Air).ok().map(OnMouse::open);
         Self::new(library, on_mouse, backups.ok(), status)
     }
 
@@ -354,6 +355,13 @@ impl Page {
             question: None,
             status,
         }
+    }
+
+    /// Another mouse holds other macros; the library is for all of them.
+    pub fn show_mouse(&mut self, model: Model) {
+        self.on_mouse = OnMouse::default_dir(model).ok().map(OnMouse::open);
+        self.written = None;
+        self.question = None;
     }
 
     /// What a button does, with the name of its macro where it is known.

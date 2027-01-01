@@ -12,6 +12,7 @@ use cosmic::widget::{self, autosize, icon, text};
 use cosmic::{Element, applet};
 
 use kone::app::panel::{self, Event, Panel, readable_on};
+use kone::hid::Model;
 use kone::link::Command;
 
 static AUTOSIZE_ID: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("kone-applet"));
@@ -31,6 +32,8 @@ struct Applet {
 #[derive(Debug, Clone)]
 enum Message {
     Panel(Event),
+    /// Show this mouse.
+    Mouse(Model),
     /// Index from 0.
     Pick(u8),
     PopupOpened,
@@ -77,6 +80,7 @@ impl cosmic::Application for Applet {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Panel(event) => self.panel.handle(event),
+            Message::Mouse(model) => self.panel.choose(model),
             Message::Pick(profile) => {
                 self.panel.send(Command::Switch(profile));
                 if let Some(id) = self.popup.take() {
@@ -173,11 +177,34 @@ impl cosmic::Application for Applet {
 
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
         let mut content = widget::column::with_capacity(8).padding([8, 0]);
+        // Without a choice to make, the heading below names the mouse.
+        let several = self.panel.connected.len() > 1;
+        if several {
+            for &model in &self.panel.connected {
+                let shown = model == self.panel.model();
+                let mut row = widget::row::with_capacity(2)
+                    .push(text::body(model.name()).width(Length::Fill))
+                    .align_y(Alignment::Center);
+                if shown {
+                    row = row.push(icon::from_name("object-select-symbolic").size(16));
+                }
+                content = content.push(
+                    applet::menu_button(row)
+                        .selected(shown)
+                        .on_press(Message::Mouse(model)),
+                );
+            }
+            content = content.push(applet::padded_control(
+                widget::divider::horizontal::default(),
+            ));
+        }
         if let Some(state) = &self.panel.state {
             let battery = state.battery.map(|b| format!("Battery {b}%"));
             content = content.push(applet::padded_control(
                 widget::row::with_children(vec![
-                    text::heading("Kone XP Air").width(Length::Fill).into(),
+                    text::heading(self.panel.model().name())
+                        .width(Length::Fill)
+                        .into(),
                     text::body(battery.unwrap_or_default()).into(),
                 ])
                 .align_y(Alignment::Center),
@@ -196,7 +223,7 @@ impl cosmic::Application for Applet {
                 content = content.push(
                     applet::menu_button(row)
                         .selected(active)
-                        .on_press(Message::Pick(profile)),
+                        .on_press_maybe(self.panel.can_switch().then_some(Message::Pick(profile))),
                 );
             }
         } else if self.panel.error.is_none() {

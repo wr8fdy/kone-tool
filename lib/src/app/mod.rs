@@ -19,13 +19,13 @@ pub mod tuning;
 pub mod words;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::mpsc::Sender;
 
 use crate::actions::{self, Group, Record};
 use crate::backup::Backup;
 use crate::copy;
 use crate::decode::record;
-use crate::link::{Block, Command, State, Update};
+use crate::hid::Model;
+use crate::link::{Block, Command, Commands, State, Update};
 use crate::protocol::{PROFILES, SLOTS, with_button};
 use crate::settings::{self, Settings as Tuning};
 use crate::whole::{self, Now};
@@ -164,7 +164,7 @@ pub struct Session {
     pub dock: dock::Page,
     /// What is being done with a macro, and how much of it is done.
     macro_work: Option<Work>,
-    commands: Option<Sender<Command>>,
+    commands: Option<Commands>,
     /// `None` while no mouse is connected.
     pub state: Option<State>,
     /// As the mouse holds it, and as edited here.
@@ -190,7 +190,7 @@ impl Session {
     pub fn open() -> Self {
         Self {
             page: Page::Buttons,
-            profile: profile::Page::open(),
+            profile: profile::Page::open(Model::Air),
             backup: backup::Page::open(),
             job: None,
             reading: None,
@@ -703,11 +703,18 @@ impl Session {
     fn mouse(&mut self, update: Update) {
         match update {
             Update::Started(commands) => {
+                let before = self.commands.as_ref().map_or(Model::Air, Commands::model);
+                if commands.model() != before {
+                    self.gone("another mouse is shown");
+                    self.profile = profile::Page::open(commands.model());
+                    self.macros.show_mouse(commands.model());
+                }
                 self.commands = Some(commands);
                 if self.page == Page::Dock {
                     self.send(Command::ReadDock);
                 }
             }
+            Update::Connected(_) => {}
             Update::State(state) => {
                 let shown = self.state.map(|s| s.profile);
                 self.state = Some(state);
@@ -795,21 +802,27 @@ impl Session {
             Update::Asleep if self.state.is_some() => {}
             Update::Asleep => self.status = ASLEEP.into(),
             Update::Unplugged => {
-                self.stop_job("the mouse was unplugged");
-                self.backup.question = None;
-                self.profile.question = None;
-                if self.macro_work.take().is_some() {
-                    self.macros.status = "Failed: the mouse was unplugged.".into();
-                }
-                self.writing = 0;
-                self.state = None;
+                self.gone("the mouse was unplugged");
                 self.status = NO_MOUSE.into();
-                // Another mouse could be plugged in next.
-                self.saved.clear();
-                self.edited.clear();
-                self.history.clear();
             }
         }
+    }
+
+    /// Ends and forgets everything about the mouse that was shown.
+    fn gone(&mut self, why: &str) {
+        self.stop_job(why);
+        self.backup.question = None;
+        self.profile.question = None;
+        if self.macro_work.take().is_some() {
+            self.macros.status = format!("Failed: {why}.");
+        }
+        self.writing = 0;
+        self.state = None;
+        self.live_stage = None;
+        self.status.clear();
+        self.saved.clear();
+        self.edited.clear();
+        self.history.clear();
     }
 
     fn loaded(&mut self, key: Key, mut data: Vec<u8>) {
@@ -1043,8 +1056,10 @@ mod tests {
         tuning.bytes().to_vec()
     }
 
+    type Receiver = std::sync::mpsc::Receiver<(Model, Command)>;
+
     /// Copying profile 1, with a macro on slot 9, to profile 2 is agreed to.
-    fn copying(dir: &std::path::Path) -> (Session, std::sync::mpsc::Receiver<Command>) {
+    fn copying(dir: &std::path::Path) -> (Session, Receiver) {
         use crate::library::{Backups, OnMouse};
         use crate::timers::{MacroFile, Timer};
         let _ = std::fs::remove_dir_all(dir);
@@ -1064,7 +1079,7 @@ mod tests {
         app.macros = macros::Page::new(None, Some(held), Some(backups), String::new());
         app.profile = profile::Page::new(names, String::new());
         app.page = Page::Profile;
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = Commands::new(Model::Air);
         app.mouse(Update::Started(sender));
         app.mouse(Update::State(State {
             profile: 0,
@@ -1095,7 +1110,7 @@ mod tests {
         let (mut app, receiver) = copying(&dir);
         let mut parts = Vec::new();
         for expected in [Block::Buttons, Block::Settings] {
-            let sent: Vec<_> = receiver.try_iter().collect();
+            let sent: Vec<_> = receiver.try_iter().map(|(_, c)| c).collect();
             let [
                 Command::Write {
                     block,
@@ -1111,7 +1126,7 @@ mod tests {
             parts.push(app.work().unwrap().progress.unwrap());
             app.mouse(Update::Written(*block, 1, new.clone()));
         }
-        let sent: Vec<_> = receiver.try_iter().collect();
+        let sent: Vec<_> = receiver.try_iter().map(|(_, c)| c).collect();
         let [Command::WriteMacro { data, button }] = sent.as_slice() else {
             panic!("{sent:?}")
         };
@@ -1153,13 +1168,9 @@ mod tests {
     }
 
     /// Answers like a mouse that holds `held`, until nothing is asked for.
-    fn answer(
-        app: &mut Session,
-        receiver: &std::sync::mpsc::Receiver<Command>,
-        held: &mut BTreeMap<Key, Vec<u8>>,
-    ) -> usize {
+    fn answer(app: &mut Session, receiver: &Receiver, held: &mut BTreeMap<Key, Vec<u8>>) -> usize {
         let mut macros = 0;
-        while let Ok(command) = receiver.try_recv() {
+        while let Ok((_, command)) = receiver.try_recv() {
             let update = match command {
                 Command::Read(block, profile) => {
                     Update::Data(block, profile, held[&(block, profile)].clone())
@@ -1252,6 +1263,19 @@ mod tests {
         app.mouse(Update::Unplugged);
         assert_eq!((app.work(), app.backup.saved.len()), (None, 3));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forgets_the_mouse_when_another_one_is_shown() {
+        let mut app = app();
+        app.mouse(Update::Started(Commands::new(Model::Air).0));
+        app.tune(M::Set(Change::Rate(0)));
+        app.apply();
+        assert!(app.state.is_some() && app.writing == 1);
+        app.mouse(Update::Started(Commands::new(Model::Ultra).0));
+        assert!(app.state.is_none() && app.changed().is_empty());
+        assert!(app.saved.is_empty() && app.history.is_empty());
+        assert_eq!((app.work(), app.can_undo()), (None, false));
     }
 
     #[test]

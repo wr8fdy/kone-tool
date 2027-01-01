@@ -24,6 +24,8 @@ const ULTRA_ID: (u16, u16) = (0x1e7d, 0x2dd2);
 /// How its configuration interface starts: usage page 0xFF01 with report 4.
 /// Another interface has a report 4 too, but not as a feature report.
 const ULTRA_CONFIG: [u8; 9] = [0x06, 0x01, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x04];
+/// Vendor usage page 0xFF02, where it announces changes.
+const ULTRA_EVENTS: [u8; 3] = [0x06, 0x02, 0xff];
 /// Feature report 2 with 38 bytes, which only the dock's interface for the
 /// lights has.
 const DOCK_LIGHTS: [u8; 5] = [0x85, 0x02, 0x95, 0x26, 0xb1];
@@ -35,8 +37,51 @@ const CONFIG_PAGE: [u8; 3] = [0x06, 0x03, 0xff];
 /// The panel applet uses the mouse for well under a second at a time.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// The mice this tool knows. Everything that belongs to a mouse is kept by
+/// model, because the Air has other serial numbers on its cable and wireless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Model {
+    Air,
+    Ultra,
+}
+
+impl Model {
+    pub const ALL: [Self; 2] = [Self::Air, Self::Ultra];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Air => "Kone XP Air",
+            Self::Ultra => "Kone Pure Ultra",
+        }
+    }
+
+    fn of(id: (u16, u16)) -> Option<Self> {
+        if WIRED_IDS.contains(&id) || RECEIVER_IDS.contains(&id) {
+            Some(Self::Air)
+        } else {
+            (id == ULTRA_ID).then_some(Self::Ultra)
+        }
+    }
+
+    fn has_config(self, descriptor: &[u8]) -> bool {
+        match self {
+            Self::Air => is_config_interface(descriptor),
+            Self::Ultra => descriptor.starts_with(&ULTRA_CONFIG),
+        }
+    }
+
+    /// Whether it announces changes on this interface.
+    fn has_events(self, descriptor: &[u8]) -> bool {
+        match self {
+            Self::Air => is_config_interface(descriptor),
+            Self::Ultra => contains(descriptor, &ULTRA_EVENTS),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
+    pub model: Model,
     pub node: PathBuf,
     pub vendor: u16,
     pub product: u16,
@@ -47,52 +92,50 @@ pub struct DeviceInfo {
     pub wireless: bool,
 }
 
+/// The Kone XP Air.
+pub fn find() -> Result<DeviceInfo> {
+    find_model(Model::Air)
+}
+
 /// The mouse on the cable, or else the receiver. The receiver usually stays
 /// plugged in, but can't reach the mouse while that is on the cable.
-pub fn find() -> Result<DeviceInfo> {
+pub fn find_model(model: Model) -> Result<DeviceInfo> {
+    let mut found = scan(Model::has_config)?;
+    found.retain(|d| d.model == model);
+    choose(model, found)
+}
+
+/// Each model that is there, even if there are two of one and `find_model`
+/// refuses to pick.
+pub fn connected() -> Vec<Model> {
+    let found = scan(Model::has_config).unwrap_or_default();
+    Model::ALL
+        .into_iter()
+        .filter(|m| found.iter().any(|d| d.model == *m))
+        .collect()
+}
+
+/// The interfaces of all known mice that `wanted` picks by their descriptors.
+fn scan(wanted: impl Fn(Model, &[u8]) -> bool) -> Result<Vec<DeviceInfo>> {
     let mut found = Vec::new();
     for entry in fs::read_dir("/sys/class/hidraw").context("listing hidraw devices")? {
         let entry = entry?;
-        let hid = entry.path().join("device");
         let Some(device) = describe(&entry) else {
             continue;
         };
-        let id = (device.vendor, device.product);
-        if !device.wireless && !WIRED_IDS.contains(&id) {
-            continue;
-        }
-        let descriptor = fs::read(hid.join("report_descriptor")).unwrap_or_default();
-        if is_config_interface(&descriptor) {
-            found.push(device);
-        }
-    }
-    choose(found)
-}
-
-/// The Kone Pure Ultra. `find` doesn't return it, because it needs `ultra`.
-pub fn find_ultra() -> Result<DeviceInfo> {
-    let mut found = Vec::new();
-    for entry in fs::read_dir("/sys/class/hidraw").context("listing hidraw devices")? {
-        let entry = entry?;
         let descriptor = fs::read(entry.path().join("device/report_descriptor"));
-        if let Some(device) = describe(&entry)
-            && (device.vendor, device.product) == ULTRA_ID
-            && descriptor.is_ok_and(|d| d.starts_with(&ULTRA_CONFIG))
-        {
+        if descriptor.is_ok_and(|d| wanted(device.model, &d)) {
             found.push(device);
         }
     }
-    match found.len() {
-        0 => bail!("no Kone Pure Ultra found"),
-        1 => Ok(found.remove(0)),
-        n => bail!("found {n} Kone Pure Ultras; connect only one"),
-    }
+    Ok(found)
 }
 
 fn describe(entry: &fs::DirEntry) -> Option<DeviceInfo> {
     let hid = entry.path().join("device");
     let uevent = fs::read_to_string(hid.join("uevent")).ok()?;
     let (vendor, product) = parse_hid_id(&uevent)?;
+    let model = Model::of((vendor, product))?;
     let name = uevent
         .lines()
         .find_map(|l| l.strip_prefix("HID_NAME="))
@@ -106,6 +149,7 @@ fn describe(entry: &fs::DirEntry) -> Option<DeviceInfo> {
         .map(|s| s.trim().to_owned())
         .unwrap_or_else(|| "unknown".into());
     Some(DeviceInfo {
+        model,
         node: PathBuf::from("/dev").join(entry.file_name()),
         vendor,
         product,
@@ -115,14 +159,18 @@ fn describe(entry: &fs::DirEntry) -> Option<DeviceInfo> {
     })
 }
 
-fn choose(mut found: Vec<DeviceInfo>) -> Result<DeviceInfo> {
+fn choose(model: Model, mut found: Vec<DeviceInfo>) -> Result<DeviceInfo> {
     if found.iter().any(|d| !d.wireless) {
         found.retain(|d| !d.wireless);
     }
+    let name = model.name();
     match found.len() {
-        0 => bail!("no Kone XP Air found; connect its cable or its wireless receiver"),
+        0 if model == Model::Air => {
+            bail!("no {name} found; connect its cable or its wireless receiver")
+        }
+        0 => bail!("no {name} found; connect its cable"),
         1 => Ok(found.remove(0)),
-        n => bail!("found {n} matching mice; connect only one"),
+        n => bail!("found {n} mice of the same kind ({name}); connect only one"),
     }
 }
 
@@ -133,9 +181,7 @@ pub fn find_dock() -> Option<PathBuf> {
         let hid = entry.path().join("device");
         let id = parse_hid_id(&fs::read_to_string(hid.join("uevent")).ok()?)?;
         let descriptor = fs::read(hid.join("report_descriptor")).ok()?;
-        let lights = descriptor
-            .windows(DOCK_LIGHTS.len())
-            .any(|w| w == DOCK_LIGHTS);
+        let lights = contains(&descriptor, &DOCK_LIGHTS);
         (DOCK_IDS.contains(&id) && lights).then(|| PathBuf::from("/dev").join(entry.file_name()))
     })
 }
@@ -150,9 +196,11 @@ fn parse_hid_id(uevent: &str) -> Option<(u16, u16)> {
 }
 
 fn is_config_interface(descriptor: &[u8]) -> bool {
-    descriptor
-        .windows(CONFIG_PAGE.len())
-        .any(|w| w == CONFIG_PAGE)
+    contains(descriptor, &CONFIG_PAGE)
+}
+
+fn contains(descriptor: &[u8], part: &[u8]) -> bool {
+    descriptor.windows(part.len()).any(|w| w == part)
 }
 
 /// Waits for input on a device. Returns false if none came in time.
@@ -172,13 +220,17 @@ fn wait_readable(file: &File, timeout: Duration) -> Result<bool> {
 
 /// Changes the mouse announces by itself. Only for listening, so it doesn't
 /// get in the way of a program that is using the mouse.
-pub struct Events(File);
+pub struct Events(File, Model);
 
 impl Events {
     pub fn open(info: &DeviceInfo) -> Result<Self> {
-        let file =
-            File::open(&info.node).with_context(|| format!("opening {}", info.node.display()))?;
-        Ok(Self(file))
+        // The Ultra has an interface of its own for them.
+        let device = scan(Model::has_events)?
+            .into_iter()
+            .find(|d| (d.vendor, d.product) == (info.vendor, info.product));
+        let node = device.context("the mouse announces nothing")?.node;
+        let file = File::open(&node).with_context(|| format!("opening {}", node.display()))?;
+        Ok(Self(file, info.model))
     }
 
     /// The next change, or `None` if none of the known ones came in time.
@@ -189,7 +241,7 @@ impl Events {
         }
         let mut report = [0; 64];
         let len = io::Read::read(&mut self.0, &mut report).context("reading events")?;
-        Ok(parse_event(&report[..len]))
+        Ok(parse_event(self.1, &report[..len]))
     }
 }
 
@@ -200,13 +252,16 @@ pub enum Event {
     DpiStage(u8),
 }
 
-/// `[8, ?, type, number from 1, ...]`, as documented by the macOS project.
-fn parse_event(report: &[u8]) -> Option<Event> {
-    match *report {
-        [0x08, _, 0x01 | 0x20, n @ 1..=PROFILES, ..] => Some(Event::Profile(n - 1)),
-        [0x08, _, 0x03 | 0xb0, n, ..] if (1..=STAGES).contains(&n.into()) => {
-            Some(Event::DpiStage(n - 1))
-        }
+/// `[8, ?, type, number from 1, ...]`, as documented by the macOS project. The
+/// Ultra's are said to be the same, but in report 3.
+fn parse_event(model: Model, report: &[u8]) -> Option<Event> {
+    let id = match model {
+        Model::Air => 0x08,
+        Model::Ultra => 0x03,
+    };
+    match *report.strip_prefix(&[id])? {
+        [_, 0x01 | 0x20, n @ 1..=PROFILES, ..] => Some(Event::Profile(n - 1)),
+        [_, 0x03 | 0xb0, n, ..] if (1..=STAGES).contains(&n.into()) => Some(Event::DpiStage(n - 1)),
         _ => None,
     }
 }
@@ -389,7 +444,7 @@ mod tests {
 
     #[test]
     fn reads_profile_and_stage_changes() {
-        let event = |kind, n| parse_event(&[8, 0, kind, n, 0]);
+        let event = |kind, n| parse_event(Model::Air, &[8, 0, kind, n, 0]);
         assert_eq!(event(0x01, 1), Some(Event::Profile(0)));
         assert_eq!(event(0x20, 5), Some(Event::Profile(4)));
         assert_eq!(event(0xb0, 2), Some(Event::DpiStage(1)));
@@ -397,13 +452,16 @@ mod tests {
         for (kind, n) in [(0x20, 6), (0x20, 0), (0xb0, 0), (0xb0, 6), (0xef, 1)] {
             assert_eq!(event(kind, n), None);
         }
-        assert_eq!(parse_event(&[3, 0, 0x20, 2, 0]), None);
-        assert_eq!(parse_event(&[8]), None);
+        let ultra = [3, 0, 0x20, 2, 0];
+        assert_eq!(parse_event(Model::Air, &ultra), None);
+        assert_eq!(parse_event(Model::Ultra, &ultra), Some(Event::Profile(1)));
+        assert_eq!(parse_event(Model::Air, &[8]), None);
     }
 
     #[test]
     fn prefers_the_cable_to_the_receiver() {
         let device = |node: &str, wireless| DeviceInfo {
+            model: Model::Air,
             node: node.into(),
             vendor: 0,
             product: 0,
@@ -412,6 +470,7 @@ mod tests {
             wireless,
         };
         let (cable, receiver) = (device("a", false), device("b", true));
+        let choose = |found| super::choose(Model::Air, found);
         let node = |found| choose(found).unwrap().node;
         assert_eq!(node(vec![receiver.clone()]), PathBuf::from("b"));
         assert_eq!(node(vec![receiver, cable.clone()]), PathBuf::from("a"));
@@ -424,6 +483,21 @@ mod tests {
         let uevent = "DRIVER=hid-generic\nHID_ID=0003:00001E7D:00002CB2\nHID_NAME=x\n";
         assert_eq!(parse_hid_id(uevent), Some((0x1e7d, 0x2cb2)));
         assert_eq!(parse_hid_id("HID_NAME=x\n"), None);
+    }
+
+    #[test]
+    fn tells_the_interfaces_of_the_ultra_apart() {
+        let model = Model::of((0x1e7d, 0x2dd2)).unwrap();
+        assert_eq!(model, Model::Ultra);
+        // Starts of interfaces 3 and 1, and a part of interface 2.
+        let config = [
+            0x06, 0x01, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x04, 0x19, 0x00,
+        ];
+        let pipe = [0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x02];
+        let events = [0xc0, 0x06, 0x02, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03];
+        let kinds =
+            [&config[..], &pipe, &events].map(|d| (model.has_config(d), model.has_events(d)));
+        assert_eq!(kinds, [(true, false), (false, false), (false, true)]);
     }
 
     #[test]

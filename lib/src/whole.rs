@@ -276,6 +276,7 @@ mod tests {
 
     fn empty() -> Backup {
         let info = DeviceInfo {
+            model: crate::hid::Model::Air,
             node: PathBuf::new(),
             vendor: 1,
             product: 2,

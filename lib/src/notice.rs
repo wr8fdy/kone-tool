@@ -10,15 +10,41 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::backup;
+use crate::hid::Model;
 
 const CHANGED: &str = "changed-lights";
-const NAMES: &str = "profile-names.json";
+/// How the files with names for each model start.
+const NAMES: &str = "profile-names";
+const CHOSEN: &str = "chosen-mouse";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
-    /// Settings of this profile were written, counted from 0.
+    /// Settings of this profile of the Air were written, counted from 0.
     Settings(u8),
     Names,
+    /// The panel is to show this mouse.
+    Chosen(Model),
+}
+
+/// The mouse to show, if one was chosen before.
+pub fn chosen() -> Option<Model> {
+    chosen_in(&backup::data_dir().ok()?)
+}
+
+fn chosen_in(dir: &Path) -> Option<Model> {
+    let name = fs::read_to_string(dir.join(CHOSEN)).ok()?;
+    Model::ALL.into_iter().find(|m| m.name() == name.trim())
+}
+
+/// Remembers the mouse to show, and tells every panel.
+pub fn choose(model: Model) -> Result<()> {
+    let dir = backup::data_dir()?;
+    choose_in(&dir, model).with_context(|| format!("writing to {}", dir.display()))
+}
+
+fn choose_in(dir: &Path, model: Model) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join(CHOSEN), model.name())
 }
 
 /// Call it after writing settings to the mouse. Without it the applet only
@@ -61,7 +87,9 @@ fn watch_dir(dir: &Path, ready: impl FnOnce(), mut send: impl FnMut(Notice) -> b
     loop {
         let len = file.read(&mut buffer).context("watching for changes")?;
         for name in names(&buffer[..len]) {
-            let notice = if name == NAMES.as_bytes() {
+            let notice = if name == CHOSEN.as_bytes() {
+                chosen_in(dir).map(Notice::Chosen)
+            } else if name.starts_with(NAMES.as_bytes()) && name.ends_with(b".json") {
                 Some(Notice::Names)
             } else if name == CHANGED.as_bytes() {
                 let profile = fs::read_to_string(dir.join(CHANGED)).ok();
@@ -100,7 +128,6 @@ mod tests {
 
     #[test]
     fn tells_what_changed() {
-        assert!(Names::default_path().unwrap().ends_with(NAMES));
         let dir = std::env::temp_dir().join(format!("kone-notice-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (ready, is_ready) = mpsc::channel();
@@ -121,7 +148,11 @@ mod tests {
         tell(&dir, 4).unwrap();
         assert_eq!(next(), Notice::Settings(4));
         fs::write(dir.join("other"), "x").unwrap();
-        Names::open(dir.join(NAMES)).unwrap().set(0, "a").unwrap();
+        choose_in(&dir, Model::Ultra).unwrap();
+        assert_eq!(next(), Notice::Chosen(Model::Ultra));
+        let path = Names::default_path(Model::Air).unwrap();
+        let names = Names::open(dir.join(path.file_name().unwrap()));
+        names.unwrap().set(0, "a").unwrap();
         assert_eq!(next(), Notice::Names);
         thread.join().unwrap().unwrap();
         fs::remove_dir_all(&dir).unwrap();

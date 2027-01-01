@@ -21,6 +21,7 @@ use kone::app::drawing::{self, Spot};
 use kone::app::tuning::{Change, Message as Tune};
 use kone::app::{Message as M, Page, Session, Work};
 use kone::decode::record;
+use kone::hid::Model;
 use kone::link;
 
 fn main() -> cosmic::iced::Result {
@@ -165,7 +166,10 @@ impl cosmic::Application for App {
     fn subscription(&self) -> Subscription<Message> {
         let mouse = Subscription::run(|| {
             let (sender, receiver) = futures::channel::mpsc::unbounded();
-            link::start(move |update| sender.unbounded_send(update).is_ok());
+            // The pages know only the Air so far.
+            link::start(&[Model::Air], move |update| {
+                sender.unbounded_send(update).is_ok()
+            });
             receiver
         })
         .map(|update| Do(M::Mouse(update)));

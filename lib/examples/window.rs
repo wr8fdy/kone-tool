@@ -5,13 +5,14 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use kone::app::{Message, Page, Session};
+use kone::hid::Model;
 use kone::link;
 
 fn main() {
     // `link` works on threads of its own. A real window passes the updates on
     // to its event loop, such as with an async channel in GTK.
     let (sender, updates) = mpsc::channel();
-    link::start(move |update| sender.send(update).is_ok());
+    link::start(&[Model::Air], move |update| sender.send(update).is_ok());
 
     let mut session = Session::open();
     session.update(Message::Page(Page::Sensor));
