@@ -32,9 +32,8 @@ pub const LIGHTS: [(usize, &str); 5] = [
     (5, "Bottom right"),
 ];
 
-/// Only the effects in `ULTRA_MANY_COLOURS` show more than the first one.
-const ULTRA_LIGHTS: [(usize, &str); 3] = [(0, "Colour 1"), (1, "Colour 2"), (2, "Colour 3")];
-const ULTRA_MANY_COLOURS: [u8; 2] = [9, 10];
+/// The record has two more, but no effect shows them.
+const ULTRA_LIGHTS: [(usize, &str); 1] = [(0, "Colour")];
 
 /// What the lights do, by stored value.
 pub const EFFECTS: [(u8, &str); 8] = [
@@ -145,13 +144,11 @@ impl Settings {
         }
     }
 
-    /// The lights whose colour shows with the effect in use, with their place in
-    /// the record.
+    /// The lights that can be coloured, with their place in the record.
     pub fn lights(&self) -> &'static [(usize, &'static str)] {
         match self.model() {
             Model::Air => &LIGHTS,
-            Model::Ultra if ULTRA_MANY_COLOURS.contains(&self.effect()) => &ULTRA_LIGHTS,
-            Model::Ultra => &ULTRA_LIGHTS[..1],
+            Model::Ultra => &ULTRA_LIGHTS,
         }
     }
 
@@ -298,10 +295,15 @@ impl Settings {
         set_checksum(&mut self.0);
     }
 
+    /// Whether the effect ignores the colours of the lights.
+    pub fn has_own_colours(&self) -> bool {
+        OWN_COLOURS.contains(&self.effect())
+    }
+
     /// The colour that most of the lights have, or else the wheel's. `None` if
     /// the lights are off or choose their colours by themselves.
     pub fn main_colour(&self) -> Option<[u8; 3]> {
-        if self.brightness() == 0 || self.effect() == 0 || OWN_COLOURS.contains(&self.effect()) {
+        if self.brightness() == 0 || self.effect() == 0 || self.has_own_colours() {
             return None;
         }
         self.common_colour()
@@ -407,12 +409,11 @@ pub mod tests {
         );
         assert_eq!(s.main_colour(), Some([0, 0, 255]));
 
-        assert_eq!(s.lights().len(), 1);
-        for (effect, lights) in [(9, 3), (10, 3), (1, 1)] {
+        for (effect, own) in [(9, true), (10, true), (1, false)] {
             s.set_effect(effect);
-            assert_eq!(s.lights().len(), lights);
+            assert_eq!(s.has_own_colours(), own);
         }
-        // The other two are the same, but this effect doesn't show them.
+        // The other two are the same, but the mouse doesn't show them.
         s.set_light(1, [9, 9, 9]);
         s.set_light(2, [9, 9, 9]);
         assert_eq!(s.main_colour(), Some([0, 0, 255]));
